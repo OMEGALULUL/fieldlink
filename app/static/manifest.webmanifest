@@ -1,2 +1,2 @@
-{"name":"FieldLink","short_name":"FieldLink","start_url":"/","scope":"/","display":"standalone","background_color":"#e4ebef","theme_color":"#0e2a40",
+{"name":"FieldLink","short_name":"FieldLink","start_url":"/","scope":"/","display":"standalone","background_color":"#e3ebf0","theme_color":"#0a2538",
 "icons":[{"src":"/static/icon-192.png","sizes":"192x192","type":"image/png"},{"src":"/static/icon-512.png","sizes":"512x512","type":"image/png"},{"src":"/static/icon-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}

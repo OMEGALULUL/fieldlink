@@ -142,6 +142,18 @@ class Service:
                 raise DeviceError("Too late: the device had already gone back to its old settings.")
             self.db.audit(who, "Kept changes", dev, p["summary"])
 
+    async def extend(self, dev_id, who):
+        """More time to look around before answering."""
+        async with self.lock(dev_id):
+            (dev, drv), p = await self.connect(dev_id), self.pending(dev_id)
+            if not p:
+                raise DeviceError("There is nothing waiting on this device.")
+            seconds = MINUTE * self.s.undo_minutes
+            deadline = time.time() + seconds
+            await drv.arm(p["token"], seconds, again=True)
+            self.db.run("UPDATE pending SET deadline=? WHERE device_id=?", deadline, dev_id)
+            self.db.audit(who, f"Took {self.s.undo_minutes} more minutes to decide", dev)
+
     async def undo(self, dev_id, who):
         async with self.lock(dev_id):
             (dev, drv), p = await self.connect(dev_id), self.pending(dev_id)

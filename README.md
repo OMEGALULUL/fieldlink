@@ -131,7 +131,13 @@ Good to know:
 - Restarting a port or PPPoE turns it off for about 8 seconds. The router plans the switch back on first, so it returns even if that cuts you off.
 - On Ubiquiti, switch on *System Log* under *Services*, or there will be few events to show. How much it reports differs by firmware.
 
-## 8. Looking after it
+## 8. Text size, colours and contrast
+
+Under *More > Text size, colours and contrast*, each person can pick larger text, light or dark, and high contrast for bright sun. The choice stays on that phone. FieldLink also follows the phone's own text size and dark mode.
+
+It is built to work with a screen reader and a keyboard: status is always given in words as well as colour, the Keep countdown is spoken at 60, 30 and 10 seconds, and *More time* restarts it. *Aim antenna* reads the signal aloud every few seconds with a screen reader on, and its tone rises as the signal improves.
+
+## 9. Looking after it
 
 - **Back up the `data` folder**, including `secret.key`. Without that file the saved passwords can't be read. With it, they can, so keep the copy somewhere safe.
 - Device settings are backed up nightly (last 30 different versions). MikroTik backups are text exports: use them to look things up or import by hand. Ubiquiti ones can be restored in the app.
@@ -146,7 +152,7 @@ Good to know:
 | "Identity key has changed" | Normal after a reset or swap: *Edit device > Ports and security > Accept a new identity key* |
 | Web page doesn't open | Allow ports 8801-8810 through the VPN and the server's firewall |
 
-## 9. Changing FieldLink
+## 10. Changing FieldLink
 
     git pull                                 get the latest
     python -m pytest tests                   check nothing broke (needs: pip install pytest)

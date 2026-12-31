@@ -84,6 +84,9 @@ def test_router_keep(tmp_path):
         assert r["pending"] and len(m.t["/system/scheduler"]) == 1
         r2 = await sv.menu_write(id, "sam", "/interface/wireless", "set", item, {"ssid": "New"}, True, 3)
         assert r2["pending"]["token"] == r["pending"]["token"] and len(m.t["/system/scheduler"]) == 1, "second change joins the first"
+        await asyncio.sleep(1)
+        await sv.extend(id, "sam")
+        assert len(m.t["/system/scheduler"]) == 1 and len(m.jobs) == 1
         await sv.keep(id, "sam")
         await asyncio.sleep(3.3)
         assert m.reboots == 0 and m.t["/interface/wireless"][0]["frequency"] == "5800" and not m.t["/system/scheduler"] and not m.t["/file"]
@@ -133,8 +136,12 @@ def test_airos_keep_undo_and_timeout(tmp_path, shell):
 
         async def change(v, minutes=2):
             return await sv.config_write(id, "sam", (await sv.config(id))["digest"], {"radio.1.txpower": v}, None, True, minutes)
-        # keep
+        # keep, after asking for more time
         await change("17")
+        await asyncio.sleep(1.2)
+        await sv.extend(id, "sam")
+        await asyncio.sleep(1.4)
+        assert not box.lines("reboots") and sv.pending(id)["deadline"] > time.time() + 1
         assert parse_cfg(box.cfg())["radio.1.txpower"] == "17" and box.cfg() == box.cfg("flash.cfg")
         assert await until(lambda: box.lines("restarts") == ["save"])
         await change("18", 3)

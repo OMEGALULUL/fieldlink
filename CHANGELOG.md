@@ -1,5 +1,13 @@
 # Changes
 
+## 1.3.0
+- Easier to read and use: stronger contrast, larger text, bigger buttons, and status always in words as well as colour.
+- Choose text size, light or dark, and high contrast under More.
+- More time button while a change waits to be kept. The yellow bar stays on screen.
+- Works with screen readers and keyboards. Live screens update without losing your place.
+- A device's sections are all visible instead of scrolling sideways. Devices that are down come first in their site.
+- Show button on password fields.
+
 ## 1.2.0
 - New Troubleshoot tab for MikroTik and Ubiquiti: port and ethernet drops, PPP drops, uptime, power loss, damaged packets and an events list.
 - Says in plain words what stands out and what to check.

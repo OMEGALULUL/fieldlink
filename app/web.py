@@ -256,7 +256,7 @@ async def del_login(req):
 @allow("viewer")
 async def devices(req):
     sv = req.app["sv"]
-    waiting = {p["device_id"]: {"who": p["who"], "deadline": p["deadline"], "summary": p["summary"]} for p in sv.db.all("SELECT * FROM pending")}
+    waiting = {p["device_id"]: {"who": p["who"], "deadline": p["deadline"], "summary": p["summary"], "since": p["token"]} for p in sv.db.all("SELECT * FROM pending")}
     rows = sv.db.all("SELECT * FROM devices ORDER BY temp_until=0, site COLLATE NOCASE, name COLLATE NOCASE")
     out = []
     for d in rows:
@@ -508,7 +508,7 @@ async def console(req):
     return web.json_response(await req.app["sv"].console(dev_id(req), who(req), str(b["command"]), b.get("protect", True)))
 
 
-@routes.post("/api/devices/{id}/{what:keep|undo|reboot|backup}")
+@routes.post("/api/devices/{id}/{what:keep|undo|extend|reboot|backup}")
 @allow("tech")
 async def act(req):
     out = await getattr(req.app["sv"], req.match_info["what"])(dev_id(req), who(req))
