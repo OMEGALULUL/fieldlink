@@ -127,4 +127,15 @@ Only then use it on live sites, starting with the easy ones to reach.
 | "Identity key has changed" | Normal after a reset or swap: *Edit device > Ports and security > Accept a new identity key* |
 | Web page doesn't open | Allow ports 8801-8810 through the VPN and the server's firewall |
 
-Developers: `pip install pytest`, then `python -m pytest tests`.
+## 8. Changing FieldLink
+
+    git pull                                 get the latest
+    python -m pytest tests                   check nothing broke (needs: pip install pytest)
+    git add -A && git commit -m "What changed"
+    git push
+    bash deploy.sh servers@YOUR-SERVER       put it on the office server
+    bash deploy.sh servers@YOUR-SERVER v1.0.0    go back to an older version
+
+For a release, raise the number in `app/__init__.py`, add a line to `CHANGELOG.md`, and tag it: `git tag -a v1.2.0 -m "What's new"`, then `git push --tags`.
+
+Keep the repository private, and never add the `data` folder: it holds the antenna passwords. `.gitignore` already leaves it out.
