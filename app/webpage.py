@@ -1,11 +1,11 @@
 """Shows a device's own web page (airOS or WebFig) on a phone, by lending it one of the server's ports."""
-import re, ssl, time
+import asyncio, re, ssl, time
 from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
 
-from .common import DeviceError, token_hash
+from .common import DeviceError, is_public, token_hash
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length"}
 COOKIE = "fieldlink"
@@ -44,7 +44,7 @@ class WebPages:
         if not (mine or free):
             raise DeviceError("Every web page slot is in use. Wait for a colleague to finish, or add ports to webpage_ports in settings.ini.")
         port = (mine or free)[0]
-        self.leases[port] = {"device": dev["id"], "session": session, "base": base, "used": now}
+        self.leases[port] = {"device": dev["id"], "session": session, "base": base, "used": now, "secret": self.must_encrypt(dev)}
         if port not in self.runners:
             app = web.Application(client_max_size=64 * 2**20)
 
@@ -63,15 +63,24 @@ class WebPages:
         return port
 
     async def _find(self, dev) -> str:
-        p = dev["web_port"]
-        tries = [f"https://{dev['host']}:{p}", f"http://{dev['host']}:{p}"] if p else [f"https://{dev['host']}", f"http://{dev['host']}"]
+        host = f"[{dev['host']}]" if ":" in dev["host"] else dev["host"]
+        at = f"{host}:{dev['web_port']}" if dev["web_port"] else host
+        secret = self.must_encrypt(dev)
+        tries = [f"https://{at}"] + ([] if secret else [f"http://{at}"])
         for base in tries:
             try:
                 async with self.client.get(base + "/", allow_redirects=False, timeout=aiohttp.ClientTimeout(total=8)):
                     return base
-            except (aiohttp.ClientError, OSError, TimeoutError):
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
                 continue
+        if secret:
+            raise DeviceError("The device's web page didn't answer over https on its public address. Plain http isn't used there, because the "
+                              "device's password could be read along the way. An admin can allow it under Edit device.")
         raise DeviceError("The device's web page isn't answering. It may be switched off, or on a different port (set it under Edit device).")
+
+    @staticmethod
+    def must_encrypt(dev):
+        return (dev["via"] == "public" or is_public(dev["host"])) and not dev["allow_plain"]
 
     def release(self, session):
         for p in [p for p, l in self.leases.items() if l["session"] == session]:
@@ -110,6 +119,8 @@ class WebPages:
                     elif low == "location":
                         u = urlsplit(v)
                         if u.hostname and u.hostname == urlsplit(base).hostname:
+                            if u.scheme == "http" and lease["secret"]:
+                                return web.Response(status=502, text="The device tried to switch to an unencrypted page on its public address, so FieldLink stopped.")
                             if u.scheme != urlsplit(base).scheme:
                                 lease["base"] = f"{u.scheme}://{u.netloc}"
                             v = (u.path or "/") + (f"?{u.query}" if u.query else "") + (f"#{u.fragment}" if u.fragment else "")
@@ -123,5 +134,5 @@ class WebPages:
                         await out.write(chunk)
                 await out.write_eof()
                 return out
-        except (aiohttp.ClientError, OSError, TimeoutError):
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
             return web.Response(status=502, text="The device's web page stopped answering. Pull down to reload.")

@@ -4,7 +4,7 @@ set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Run it with sudo."; exit 1; }
 SRC="$(cd "$(dirname "$0")" && pwd)"; DST=/opt/fieldlink
 command -v apt-get >/dev/null && { apt-get update -qq; apt-get install -y -qq python3 python3-venv >/dev/null; }
-python3 -c 'import sys; sys.exit(sys.version_info < (3,11))' || { echo "Python 3.11 or newer is needed (Debian 12, Ubuntu 24.04 or later)."; exit 1; }
+python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' || { echo "Python 3.10 or newer is needed (Debian 12, Ubuntu 22.04 or later)."; exit 1; }
 id fieldlink >/dev/null 2>&1 || useradd --system --home "$DST" --shell /usr/sbin/nologin fieldlink
 mkdir -p "$DST"
 if [ "$SRC" != "$DST" ]; then

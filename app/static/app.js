@@ -139,19 +139,19 @@ function viewDevices() {
   function draw() {
     const nDown = devices.filter(d => d.state && !d.state.up).length;
     downLabel.textContent = `Only show down (${nDown})`;
-    const q = search.trim().toLowerCase(), hit = devices.filter(d => (!onlyDown || d.state && !d.state.up) && `${d.name} ${d.site} ${d.host} ${kindName(d.kind)}`.toLowerCase().includes(q));
+    const q = search.trim().toLowerCase(), hit = devices.filter(d => (!onlyDown || d.state && !d.state.up) && `${d.name} ${d.site} ${d.host} ${d.public_host} ${kindName(d.kind)}`.toLowerCase().includes(q));
     const groups = {};
-    for (const d of hit) (groups[d.site || "No site"] ||= []).push(d);
-    list.replaceChildren(...!devices.length ? [h("div", { class: "empty" }, h("h2", {}, "No devices yet"), h("p", {}, can("admin") ? "Save an antenna login first, then add devices one by one, from a file, or by scanning a range." : "Ask an admin to add your antennas."),
+    for (const d of hit) (groups[d.temp_until ? "Opened by address" : d.site || "No site"] ||= []).push(d);
+    list.replaceChildren(...!devices.length ? [h("div", { class: "empty" }, h("h2", {}, "No devices yet"), h("p", {}, can("admin") ? "Connect to an antenna by its IP address, or add your devices one by one, from a file, or by scanning a range." : can("tech") ? "Connect to an antenna by its IP address, or ask an admin to add your devices." : "Ask an admin to add your antennas."),
       can("admin") && h("div", { class: "btns" }, h("a", { class: "btn main", href: "#/more" }, "Add devices")))]
       : !hit.length ? [h("div", { class: "empty" }, h("h2", {}, onlyDown && !q ? "Everything is up" : "Nothing matches"), h("p", {}, onlyDown && !q ? "No device is down right now." : "Try part of the name, site or IP address."))]
       : Object.entries(groups).flatMap(([site, ds]) => [h("div", { class: "group" }, h("h2", {}, site), h("span", { class: "soft small" }, `${ds.filter(d => d.state?.up).length} of ${ds.length} up`)),
         h("ul", { class: "list" }, ds.map(d => h("li", {}, h("a", { class: "item", href: `#/d/${d.id}` },
           h("span", { class: "dot " + (!d.state ? "unknown" : d.state.up ? "" : "down"), role: "img", "aria-label": !d.state ? "Not checked yet" : d.state.up ? "Up" : "Down" }),
-          h("span", { class: "grow" }, h("b", {}, d.name), h("span", { class: "soft small num" }, `${d.host}, ${kindName(d.kind)}`)),
+          h("span", { class: "grow" }, h("b", {}, d.name), h("span", { class: "soft small num" }, `${d.address}${d.via === "public" ? " (public)" : ""}, ${kindName(d.kind)}`)),
           d.pending ? h("span", { class: "tag num" }, `Undo in ${mmss(left(d.pending))}`) : d.state?.up ? h("span", { class: "soft small num" }, d.state.ms != null && `${d.state.ms} ms`) : d.state && h("span", { class: "bad small" }, d.state.at ? `Down, seen ${ago(d.state.at)}` : "Down")))))]));
   }
-  frame({ title: "Devices", nav: "Devices" }, box, h("label", { class: "switch", style: "margin:12px 0 4px" }, down, downLabel), list);
+  frame({ title: "Devices", nav: "Devices" }, can("tech") && h("button", { class: "btn main", style: "width:100%;margin-bottom:12px", onclick: connectSheet }, "Connect to an address"), box, h("label", { class: "switch", style: "margin:12px 0 4px" }, down, downLabel), list);
   draw();
   return every(5000, async () => { try { await loadDevices(); draw(); } catch (e) { if (!devices.length) list.replaceChildren(h("div", { class: "empty" }, h("h2", {}, "No connection"), h("p", {}, e.message))); } });
 }
@@ -178,10 +178,10 @@ async function viewDevice(id, tab, query) {
   if (!d) { location.hash = "/"; return; }
   const mk = d.kind === "mikrotik", base = `#/d/${id}/`;
   const tabs = [["Status", "status"], can("tech") || mk ? ["Settings", "settings"] : null, can("tech") && ["Console", "console"], can("tech") && ["Backups", "backups"], can("tech") && ["Log", "log"]].filter(Boolean);
-  const page = frame({ title: d.name, sub: [d.host, d.site].filter(Boolean).join(", "), back: tab === "settings" && query.get("path") ? base + "settings" : "/", nav: "Devices", wait: waitBar(d),
+  const page = frame({ title: d.name, sub: [d.address + (d.via === "public" ? " (public address)" : ""), d.site].filter(Boolean).join(", "), back: tab === "settings" && query.get("path") ? base + "settings" : "/", nav: "Devices", wait: waitBar(d),
     tabs: tabs.map(([l, t]) => [l, base + t, t === tab]) });
   // Keep the waiting bar honest while someone else, or the device itself, acts.
-  const sig = x => x?.pending ? x.pending.deadline + x.pending.summary : "", was = sig(d);
+  const sig = x => (x?.via || "") + (x?.pending ? x.pending.deadline + x.pending.summary : ""), was = sig(d);
   const stopWatch = every(4000, async () => { await loadDevices().catch(() => {}); const now = devices.find(x => x.id === id); if (sig(now) !== was && !document.querySelector("dialog")) render(); });
   const stop = await ({ status: tabStatus, settings: mk ? tabMenus : tabConfig, console: tabConsole, backups: tabBackups, log: tabLog }[tab] || tabStatus)(page, d, query);
   return () => { stopWatch(); clearInterval(waitTimer); stop?.(); };
@@ -199,6 +199,8 @@ const facts = pairs => h("dl", { class: "facts" }, pairs.filter(([, v]) => v != 
 function tabStatus(page, d) {
   const out = h("div", {}, h("p", { class: "soft" }, "Asking the device…"));
   let got = false;
+  if (d.temp_until && can("tech")) page.append(h("div", { class: "panel" }, h("h2", {}, "Opened by address"), h("p", { class: "soft", style: "margin-top:4px" }, "It leaves the list a day after it was last used, unless you save it."),
+    h("div", { class: "btns", style: "margin-top:12px" }, h("button", { class: "btn", onclick: () => saveSheet(d) }, "Save to the list"))));
   page.append(out, h("div", { class: "btns" }, h("button", { class: "btn main", onclick: () => aim(d) }, "Aim antenna"), can("tech") && h("button", { class: "btn", onclick: e => openPage(e, d) }, "Open its web page")),
     h("div", { class: "btns" }, can("tech") && h("button", { class: "btn danger", onclick: () => sheet(`Restart ${d.name}?`, h("p", { style: "margin-top:8px" }, "Everyone behind it loses connection for a minute or two."), { danger: true, label: "Restart", busyLabel: "Restarting", submit: async () => { await api(`devices/${d.id}/reboot`, {}); toast("Restarting."); } }) }, "Restart"),
       can("admin") && h("button", { class: "btn", onclick: () => editDevice(d) }, "Edit device")));
@@ -443,18 +445,43 @@ function viewMore() {
       row("Log out", "", async () => { await api("logout", {}).catch(() => {}); S.user = null; boot(); })),
     h("p", { class: "soft small", style: "margin-top:20px" }, `FieldLink ${S.version}${S.demo ? ", demo" : ""}`));
 }
+async function connectSheet() {
+  const saved = await api("login-names").catch(e => (toast(e.message), null)); if (!saved) return;
+  const typed = h("div", {}, field("Username", text("username", "", { autocomplete: "off" })), field("Password", text("password", "", { type: "password", autocomplete: "new-password" })));
+  const login = pick("login_id", [["", "Type it in"], ...saved.map(l => [l.id, l.name])], "");
+  login.addEventListener("change", () => typed.hidden = !!login.value);
+  const kind = pick("kind", [["", "Work it out for me"], ["airos", "Ubiquiti airMAX (airOS)"], ["mikrotik", "MikroTik"]], "");
+  sheet("Connect to an address", [field("IP address", text("address", "", { required: true, inputmode: "url", placeholder: "41.0.0.5 or 10.20.1.21" }), "Public or internal. Add :port if SSH is on another port."), field("Type", kind), saved.length ? field("Antenna's login", login) : "", typed,
+    h("details", { style: "margin-top:16px" }, h("summary", { style: "font-weight:600;cursor:pointer" }, "Ports"), field("MikroTik API port", text("api_port", "", { inputmode: "numeric", placeholder: "8729, then 8728" })), field("Web page port", text("web_port", "", { inputmode: "numeric", placeholder: "Automatic" })),
+      tick("allow_plain", "Allow unencrypted connections to a public address. Others along the way could read the device's password.", false))], {
+    label: "Connect", busyLabel: "Connecting", submit: async f => {
+      const id = saved.length ? +login.value : 0;
+      const r = await api("connect", { address: f.address.value, kind: f.kind.value, login_id: id || null, username: id ? "" : f.username.value, password: id ? "" : f.password.value, api_port: f.api_port.value, web_port: f.web_port.value, allow_plain: f.allow_plain.checked });
+      if (r.existing) toast("Already in the list, so it opened with its saved login.");
+      await loadDevices(); location.hash = `/d/${r.id}`;
+    } });
+}
+function saveSheet(d) {
+  const sites = [...new Set(devices.map(x => x.site).filter(Boolean))];
+  sheet("Save to the list", [field("Name", text("name", d.name, { required: true })), field("Site", text("site", "", { list: "save-sites" })), h("datalist", { id: "save-sites" }, sites.map(x => h("option", { value: x }))), h("p", { class: "soft", style: "margin-top:14px" }, "Its login is saved with it, encrypted on the server.")], {
+    label: "Save", busyLabel: "Saving", submit: async f => { await api(`devices/${d.id}/save`, { name: f.name.value, site: f.site.value }); toast("Saved."); await refresh(); } });
+}
 async function editDevice(d, preset = {}) {
   const logins = await api("logins").catch(e => (toast(e.message), null)); if (!logins) return;
+  if (d?.temp_until) logins.unshift({ id: d.login_id, name: "The one it was opened with" });
   if (!logins.length) { toast("Save a device login first."); location.hash = "/more/logins"; return; }
-  const v = d || preset, sites = [...new Set(devices.map(x => x.site).filter(Boolean))], tls = tick("api_tls", "Encrypt the MikroTik API (api-ssl, port 8729)", !!v.api_tls);
+  const v = d || preset, sites = [...new Set(devices.map(x => x.site).filter(Boolean))], tls = tick("api_tls", "Encrypt the MikroTik API (api-ssl, port 8729)", !!v.api_tls), plain = tick("allow_plain", "Allow unencrypted connections here. Others along the way could read the device's password.", !!v.allow_plain);
   const kind = pick("kind", [["mikrotik", "MikroTik"], ["airos", "Ubiquiti airMAX (airOS)"]], v.kind || "mikrotik");
-  const s = sheet(d ? "Edit device" : "Add a device", [field("Name", text("name", v.name || "")), field("IP address", text("host", v.host || "", { required: true, inputmode: "decimal" })), field("Type", kind), field("Site", text("site", v.site || "", { list: "sites" })), h("datalist", { id: "sites" }, sites.map(x => h("option", { value: x }))),
+  const s = sheet(d ? "Edit device" : "Add a device", [field("Name", text("name", v.name || "")), field("Internal address", text("host", v.host || "", { inputmode: "decimal" }), "Used first whenever it answers."), field("Public address", text("public_host", v.public_host || ""), "Used when the internal one doesn't answer. An IP or a name. One of the two is enough."), field("Type", kind), field("Site", text("site", v.site || "", { list: "sites" })), h("datalist", { id: "sites" }, sites.map(x => h("option", { value: x }))),
     field("Login", pick("login_id", logins.map(l => [l.id, l.name]), v.login_id)), field("Site notes", h("textarea", { class: "in", name: "notes", value: v.notes || "", style: "min-height:80px" }), "Gate codes, contacts, climbing notes. Everyone who can log in sees them."),
-    h("details", { style: "margin-top:16px" }, h("summary", { style: "font-weight:600;cursor:pointer" }, "Ports and security"), field("SSH port", text("ssh_port", v.ssh_port || 22, { inputmode: "numeric" })), field("MikroTik API port", text("api_port", v.api_port || 8728, { inputmode: "numeric" })), tls, field("Web page port", text("web_port", v.web_port || "", { inputmode: "numeric", placeholder: "Automatic" })),
+    h("details", { style: "margin-top:16px" }, h("summary", { style: "font-weight:600;cursor:pointer" }, "Ports and security"), h("h3", { style: "margin-top:16px" }, "On the internal address"), field("SSH port", text("ssh_port", v.ssh_port || 22, { inputmode: "numeric" })), field("MikroTik API port", text("api_port", v.api_port || 8728, { inputmode: "numeric" })), tls, field("Web page port", text("web_port", v.web_port || "", { inputmode: "numeric", placeholder: "Automatic" })),
+      h("h3", { style: "margin-top:22px" }, "On the public address"), field("SSH port", text("public_ssh_port", v.public_ssh_port || 22, { inputmode: "numeric" })), field("MikroTik API port", text("public_api_port", v.public_api_port || 8729, { inputmode: "numeric" })), field("Web page port", text("public_web_port", v.public_web_port || "", { inputmode: "numeric", placeholder: "Automatic" })),
+      plain,
       d && tick("new_key", "Accept a new identity key (after a reset or swap)", false))], {
     label: "Save", busyLabel: "Saving", extra: d && h("button", { class: "btn danger", type: "button", onclick: () => { s.close(); sheet(`Remove ${d.name}?`, h("p", { style: "margin-top:8px" }, "It leaves the list and its backups are deleted. The device itself isn't touched."), { danger: true, label: "Remove", submit: async () => { await api(`devices/${d.id}`, undefined, "DELETE"); await loadDevices(); location.hash = "/"; } }); } }, "Remove"),
-    submit: async f => { const r = await api("devices", { id: d?.id, name: f.name.value, host: f.host.value, kind: f.kind.value, site: f.site.value, login_id: +f.login_id.value, notes: f.notes.value, ssh_port: f.ssh_port.value, api_port: f.api_port.value, api_tls: f.api_tls.checked, web_port: f.web_port.value, new_key: f.new_key?.checked }); toast("Saved."); await loadDevices(); if (preset.done) preset.done(); else if (location.hash === `#/d/${r.id}`) render(); else location.hash = `/d/${r.id}`; } });
+    submit: async f => { const r = await api("devices", { id: d?.id, name: f.name.value, host: f.host.value, public_host: f.public_host.value, public_ssh_port: f.public_ssh_port.value, public_api_port: f.public_api_port.value, public_web_port: f.public_web_port.value, allow_plain: f.allow_plain.checked, kind: f.kind.value, site: f.site.value, login_id: +f.login_id.value, notes: f.notes.value, ssh_port: f.ssh_port.value, api_port: f.api_port.value, api_tls: f.api_tls.checked, web_port: f.web_port.value, new_key: f.new_key?.checked }); toast("Saved."); await loadDevices(); if (preset.done) preset.done(); else if (location.hash === `#/d/${r.id}`) render(); else location.hash = `/d/${r.id}`; } });
   tls.firstChild.addEventListener("change", e => { const p = s.querySelector("[name=api_port]"); if (["8728", "8729"].includes(p.value)) p.value = e.target.checked ? 8729 : 8728; });
+  plain.firstChild.addEventListener("change", e => { const p = s.querySelector("[name=public_api_port]"); if (["8728", "8729"].includes(p.value)) p.value = e.target.checked ? 8728 : 8729; });
 }
 function scanSheet() {
   const out = h("div");
@@ -466,7 +493,7 @@ function scanSheet() {
 }
 function importSheet() {
   const out = h("div"), area = h("textarea", { class: "in code", name: "csv", required: true, placeholder: "name,ip,type,login,site\nRidge sector,10.20.1.21,ubiquiti,Standard antennas,Ridge tower" });
-  sheet("Import a list", [field("Devices, one per line", area, "First line: name, ip, type, login, site, notes. Type is mikrotik or ubiquiti. Login is the name of a saved device login."), h("input", { type: "file", accept: ".csv,text/csv", "aria-label": "Choose a CSV file", style: "margin-top:12px", onchange: async e => area.value = await e.target.files[0]?.text() ?? "" }), out], { label: "Import", busyLabel: "Importing", submit: async () => {
+  sheet("Import a list", [field("Devices, one per line", area, "First line: name, ip, public ip, type, login, site, notes. Give either address or both. Type is mikrotik or ubiquiti. Login is the name of a saved device login."), h("input", { type: "file", accept: ".csv,text/csv", "aria-label": "Choose a CSV file", style: "margin-top:12px", onchange: async e => area.value = await e.target.files[0]?.text() ?? "" }), out], { label: "Import", busyLabel: "Importing", submit: async () => {
     const r = await api("import", { csv: area.value.includes("\t") ? area.value.replace(/\t/g, ",") : area.value }); await loadDevices();
     out.replaceChildren(h("p", { style: "margin-top:14px;font-weight:600" }, `Added ${r.added}.`), r.problems.length ? h("ul", { class: "bad" }, r.problems.map(p => h("li", {}, p))) : ""); return false;
   } });

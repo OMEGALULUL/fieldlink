@@ -2,7 +2,7 @@
 import asyncio, copy, random, re, time
 
 from .airos import AirOS, digest, duration, parse_cfg
-from .common import DeviceError, DeviceTimeout, hash_password
+from .common import DeviceTimeout, hash_password
 from .routeros import RouterOS, Trap
 
 
@@ -287,6 +287,13 @@ def install(sv):
         id = db.run("INSERT INTO devices(name,host,kind,site,login_id,notes) VALUES(?,?,?,?,?,?)", name, host, kind, site, login, notes)
         models[id] = model
     P = lambda *a: a
+
+    def pretend(dev):
+        """Whatever address is typed in the demo turns into a pretend antenna."""
+        if dev["kind"] == "airos":
+            return AirModel(aircfg(f"Antenna at {dev['host']}", "Demo-North", dev["host"] if dev["host"][:1].isdigit() else "10.20.9.77", "0", "21", "managed"),
+                            "Demo dish M5", "v6.3.11", -67, 90, 4100, False)
+        return RouterModel(router(f"Router at {dev['host']}", "Demo router 5-port", "7.16.2 (stable)", "10.20.9.78", [P("Ridge sector", "02:0C:42:11:40:02", -64, 91, "6")]))
     add("Ridge backhaul", "10.20.1.10", "mikrotik", "Ridge tower", RouterModel(router(
         "Ridge backhaul", "Demo 5 GHz AC", "7.16.2 (stable)", "10.20.1.10", [P("Silo backhaul", "02:0C:42:11:20:0A", -58, 94, "12")])))
     add("Ridge sector north", "10.20.1.21", "airos", "Ridge tower", AirModel(
@@ -302,6 +309,9 @@ def install(sv):
         [P("Workshop", "02:15:6D:4A:31:05", -69, 84, 1900)]))
     add("Farm 9 dam wall", "10.20.9.12", "airos", "Clients", AirModel(
         aircfg("Farm 9 dam wall", "Demo-North", "10.20.9.12", "0", "23", "managed"), "Demo dish M5", "v6.3.11", -74, 71, 8100, False))
+    away = AirModel(aircfg("Quarry office", "Demo-North", "203.0.113.40", "0", "23", "managed"), "Demo dish AC", "v8.7.11", -63, 95, 2700, False)
+    add("Quarry office", "", "airos", "Clients", away)
+    db.run("UPDATE devices SET public_host='203.0.113.40' WHERE name='Quarry office'")
     down = AirModel(aircfg("School", "Demo-North", "10.20.9.31", "0", "23", "managed"), "Demo dish M5", "v6.3.11", -66, 92, 5200, False)
     down.down_until = time.time() + 10**9
     add("School", "10.20.9.31", "airos", "Clients", down)
@@ -311,13 +321,17 @@ def install(sv):
             d = cls(dev, *a)
             d.model = models.get(dev["id"])
             if d.model is None:
-                raise DeviceError("Demo mode can only talk to its own pretend devices.")
+                d.model = models[dev["id"]] = pretend(dev)
             return d
         return f
 
-    async def check(dev, limit):
+    async def detect(host, kind, ssh_port, api_port, public, allow_plain):
+        await asyncio.sleep(.8)
+        return {"kind": kind or ("mikrotik" if host[-1:] in "13579" else "airos"), "api_port": 8729, "api_tls": 1}
+
+    async def check(dev, limit, tries=2):
         m = models.get(dev["id"])
-        ok = bool(m) and not m.down
+        ok = not (m and m.down)
         sv.up[dev["id"]] = {"up": ok, "ms": random.randint(2, 19) if ok else None, "at": time.time() if ok else time.time() - 7400}
     sv.factories = {"mikrotik": make(DemoRouter), "airos": make(DemoAirOS)}
-    sv.check, sv.s.check_every = check, 5
+    sv.check, sv.detect, sv.s.check_every = check, detect, 5

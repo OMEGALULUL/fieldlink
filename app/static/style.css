@@ -17,6 +17,7 @@
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--steel);color:var(--ink);font:400 17px/1.45 Barlow,system-ui,sans-serif;-webkit-tap-highlight-color:transparent}
 h1,h2,h3,p{margin:0}
+h3{font-size:17px;font-weight:600}
 h1{font-size:27px;line-height:1.15;font-weight:600;letter-spacing:-.01em}
 h2{font-size:19px;line-height:1.25;font-weight:600}
 button,input,select,textarea{font:inherit;color:inherit}

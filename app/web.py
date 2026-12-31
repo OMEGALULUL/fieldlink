@@ -5,7 +5,7 @@ from pathlib import Path
 from aiohttp import web
 
 from . import VERSION
-from .common import DeviceError, DeviceTimeout, check_password, hash_password, hide_secrets, token_hash
+from .common import DeviceError, DeviceTimeout, check_password, hash_password, hide_secrets, is_public, token_hash
 from .webpage import COOKIE, WebPages
 
 STATIC = Path(__file__).parent / "static"
@@ -46,6 +46,8 @@ async def gate(req, handler):
     try:
         res = await handler(req)
     except DeviceTimeout as e:
+        if req.path.startswith("/api/devices/") and req.match_info.get("id", "").isdigit():
+            sv.lost(int(req.match_info["id"]))
         res = fail(str(e), 504)
     except DeviceError as e:
         res = fail(str(e), 409)
@@ -209,7 +211,13 @@ async def save_user(req):
 @allow("admin")
 async def logins(req):
     return web.json_response(req.app["sv"].db.all(
-        "SELECT l.id,l.name,l.username,(SELECT count(*) FROM devices d WHERE d.login_id=l.id) AS used FROM logins l ORDER BY name"))
+        "SELECT l.id,l.name,l.username,(SELECT count(*) FROM devices d WHERE d.login_id=l.id) AS used FROM logins l WHERE hidden=0 ORDER BY name"))
+
+
+@routes.get("/api/login-names")
+@allow("tech")
+async def login_names(req):
+    return web.json_response(req.app["sv"].db.all("SELECT id,name FROM logins WHERE hidden=0 ORDER BY name"))
 
 
 @routes.post("/api/logins")
@@ -249,23 +257,103 @@ async def del_login(req):
 async def devices(req):
     sv = req.app["sv"]
     waiting = {p["device_id"]: {"who": p["who"], "deadline": p["deadline"], "summary": p["summary"]} for p in sv.db.all("SELECT * FROM pending")}
-    rows = sv.db.all("SELECT id,name,host,kind,site,login_id,ssh_port,api_port,api_tls,web_port,notes FROM devices ORDER BY site COLLATE NOCASE, name COLLATE NOCASE")
-    return web.json_response({"now": time.time(), "devices": [{**d, "state": sv.up.get(d["id"]), "pending": waiting.get(d["id"])} for d in rows]})
+    rows = sv.db.all("SELECT * FROM devices ORDER BY temp_until=0, site COLLATE NOCASE, name COLLATE NOCASE")
+    out = []
+    for d in rows:
+        live = sv.resolve(d)
+        d.pop("host_key")
+        out.append({**d, "address": live["host"], "via": live["via"], "state": sv.up.get(d["id"]), "pending": waiting.get(d["id"])})
+    return web.json_response({"now": time.time(), "devices": out})
+
+
+def split_port(v) -> tuple[str, int]:
+    """41.0.0.5:2222 means SSH port 2222. Leaves IPv6 alone."""
+    host, colon, port = str(v).strip().rpartition(":")
+    return (host, int(port)) if colon and ":" not in host and port.isdigit() else (str(v).strip(), 0)
+
+
+def clean_address(v):
+    v = str(v or "").strip()
+    if v and (not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", v) or v.startswith("-")):
+        raise DeviceError(f"{v} isn't an IP address or a name.")
+    return v
+
+
+def port_of(b, key, default, low=1):
+    try:
+        n = int(b.get(key) or default)
+    except ValueError:
+        n = -1
+    if not low <= n <= 65535:
+        raise DeviceError("Ports are numbers from 1 to 65535.")
+    return n
 
 
 def clean_device(sv, b):
-    host, kind = str(b["host"]).strip(), b["kind"]
-    if kind not in ("mikrotik", "airos") or not re.fullmatch(r"[A-Za-z0-9.:-]{1,253}", host) or host.startswith("-"):
-        raise DeviceError("Enter the device's IP address and pick its type.")
+    b, kind = dict(b), b["kind"]
+    if kind not in ("mikrotik", "airos"):
+        raise DeviceError("Pick the device's type, MikroTik or Ubiquiti.")
+    host, public = clean_address(b.get("host")), clean_address(b.get("public_host"))
+    if is_public(host) and not public:  # typed in the internal box, but it is an internet address
+        public, host = host, ""
+        b.update(public_ssh_port=b.get("ssh_port"), public_web_port=b.get("web_port"),
+                 public_api_port=None if str(b.get("api_port") or 8728) == "8728" else b["api_port"])
+        b.update(ssh_port=None, web_port=None, api_port=None)
+    if not (host or public):
+        raise DeviceError("Enter an internal address, a public address, or both.")
     if not sv.db.one("SELECT 1 FROM logins WHERE id=?", b.get("login_id")):
         raise DeviceError("Pick a saved login for this device.")
-    port = lambda k, d, lo=1: int(b.get(k) or d) if lo <= int(b.get(k) or d) <= 65535 else (_ for _ in ()).throw(DeviceError("Ports are numbers from 1 to 65535."))
-    tls = 1 if b.get("api_tls") else 0
-    return (str(b.get("name") or host).strip()[:80], host, kind, str(b.get("site") or "").strip()[:80], b["login_id"], port("ssh_port", 22),
-            port("api_port", 8729 if tls else 8728), tls, port("web_port", 0, 0), str(b.get("notes") or "")[:2000])
+    tls, plain = 1 if b.get("api_tls") else 0, 1 if b.get("allow_plain") else 0
+    return (str(b.get("name") or host or public).strip()[:80], host, kind, str(b.get("site") or "").strip()[:80], b["login_id"], port_of(b, "ssh_port", 22),
+            port_of(b, "api_port", 8729 if tls else 8728), tls, port_of(b, "web_port", 0, 0), str(b.get("notes") or "")[:2000],
+            public, port_of(b, "public_ssh_port", 22), port_of(b, "public_api_port", 8728 if plain else 8729), port_of(b, "public_web_port", 0, 0), plain)
 
 
-COLS = "name,host,kind,site,login_id,ssh_port,api_port,api_tls,web_port,notes"
+COLS = "name,host,kind,site,login_id,ssh_port,api_port,api_tls,web_port,notes,public_host,public_ssh_port,public_api_port,public_web_port,allow_plain"
+MARKS = ",".join("?" * len(COLS.split(",")))
+
+
+def duplicate(sv, vals, id=None):
+    """Several devices may share one public address behind port forwards, so the ports have to match too."""
+    for col, side in (("host", ""), ("public_host", "public_")):
+        v = dict(zip(COLS.split(","), vals))
+        port = side + ("api_port" if v["kind"] == "mikrotik" else "ssh_port")
+        if v[col] and sv.db.one(f"SELECT 1 FROM devices WHERE {col}=? AND {port}=? AND kind=? AND id IS NOT ?", v[col], v[port], v["kind"], id):
+            return v[col]
+
+
+@routes.post("/api/connect")
+@allow("tech")
+async def connect(req):
+    """Log in to an address a tech typed, without it being in the list first."""
+    sv, b = req.app["sv"], await req.json()
+    typed, web_port = str(b["address"]).strip(), port_of(b, "web_port", 0, 0)
+    if m := re.match(r"https?://([^/]+)", typed):  # pasted from a browser: that port is the web page's
+        host, n = split_port(m[1])
+        ssh_port, web_port = port_of(b, "ssh_port", 22), web_port or n
+    else:
+        host, n = split_port(typed.strip("/"))
+        ssh_port = port_of({"p": n or b.get("ssh_port")}, "p", 22)
+    host = clean_address(host.strip("[]"))
+    if not host:
+        return fail("Type the antenna's IP address.")
+    if b.get("kind") not in ("", None, "mikrotik", "airos"):
+        raise ValueError("kind")
+    login_id, username = b.get("login_id") or None, str(b.get("username") or "").strip()
+    if login_id and not sv.db.one("SELECT 1 FROM logins WHERE id=? AND hidden=0", login_id):
+        return fail("That saved login is gone. Pick another.")
+    if not login_id and not username:
+        return fail("Type the username the antenna uses.")
+    return web.json_response(await sv.quick_connect(who(req), host, b.get("kind") or "", login_id, username, str(b.get("password") or ""), ssh_port,
+                                                    port_of(b, "api_port", 0, 0), web_port, bool(b.get("allow_plain"))))
+
+
+@routes.post("/api/devices/{id}/save")
+@allow("tech")
+async def save_temp(req):
+    b = await req.json()
+    req.app["sv"].save_temp(dev_id(req), who(req), str(b.get("name") or ""), str(b.get("site") or ""))
+    return web.json_response({"ok": True})
 
 
 @routes.post("/api/devices")
@@ -273,17 +361,19 @@ COLS = "name,host,kind,site,login_id,ssh_port,api_port,api_tls,web_port,notes"
 async def save_device(req):
     sv, b = req.app["sv"], await req.json()
     vals, id = clean_device(sv, b), b.get("id")
-    if sv.db.one("SELECT 1 FROM devices WHERE host=? AND ssh_port=? AND api_port=? AND id IS NOT ?", vals[1], vals[5], vals[6], id):
-        return fail(f"{vals[1]} is already in the list.")
+    if clash := duplicate(sv, vals, id):
+        return fail(f"{clash} is already in the list.")
     if id:
         if sv.pending(id):
             return fail("Keep or undo the waiting change on this device first.")
-        sv.db.run(f"UPDATE devices SET {','.join(c + '=?' for c in COLS.split(','))} WHERE id=?", *vals, id)
+        sv.db.run(f"UPDATE devices SET temp_until=0,{','.join(c + '=?' for c in COLS.split(','))} WHERE id=?", *vals, id)
+        sv.db.run("UPDATE logins SET hidden=0, name=? WHERE id=? AND hidden=1", f"{vals[0]} login {id}", vals[4])
         if b.get("new_key"):
             sv.db.run("UPDATE devices SET host_key='' WHERE id=?", id)
         sv.forget(id)
     else:
-        id = sv.db.run(f"INSERT INTO devices({COLS}) VALUES(?,?,?,?,?,?,?,?,?,?)", *vals)
+        id = sv.db.run(f"INSERT INTO devices({COLS}) VALUES({MARKS})", *vals)
+    sv.via.pop(id, None)
     dev = sv.device(id)
     sv.db.audit(who(req), "Saved device", dev, {"host": dev["host"], "accepted_new_key": bool(b.get("new_key"))})
     asyncio.create_task(sv.check(dev, asyncio.Semaphore(1)))
@@ -296,8 +386,7 @@ async def del_device(req):
     sv, dev = req.app["sv"], req.app["sv"].device(dev_id(req))
     if sv.pending(dev["id"]):
         return fail("Keep or undo the waiting change on this device first.")
-    sv.forget(dev["id"])
-    sv.db.run("DELETE FROM devices WHERE id=?", dev["id"])
+    sv.drop_device(dev["id"])
     sv.db.audit(who(req), "Removed device from the list", dev)
     return web.json_response({"ok": True})
 
@@ -305,11 +394,11 @@ async def del_device(req):
 @routes.post("/api/import")
 @allow("admin")
 async def import_devices(req):
-    """CSV with a header row: name, ip, type, login, site, notes."""
+    """CSV with a header row: name, ip, public ip, type, login, site, notes. An address may end in :port for SSH."""
     sv, text = req.app["sv"], (await req.json())["csv"].lstrip("\ufeff").strip()
     first = text.splitlines()[0] if text else ""
     added, problems = 0, []
-    names = {l["name"].lower(): l["id"] for l in sv.db.all("SELECT id,name FROM logins")}
+    names = {l["name"].lower(): l["id"] for l in sv.db.all("SELECT id,name FROM logins WHERE hidden=0")}
     for n, row in enumerate(csv.DictReader(io.StringIO(text), delimiter=";" if first.count(";") > first.count(",") else ","), 2):
         r = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if isinstance(v, str)}
         kind = r.get("type", "").lower()
@@ -317,11 +406,12 @@ async def import_devices(req):
         try:
             if r.get("login", "").lower() not in names:
                 raise DeviceError(f"no saved login called {r.get('login') or '(empty)'}")
-            vals = clean_device(sv, {"name": r.get("name"), "host": r.get("ip") or r.get("host") or "", "kind": kind, "site": r.get("site"),
-                                     "login_id": names[r["login"].lower()], "notes": r.get("notes")})
-            if sv.db.one("SELECT 1 FROM devices WHERE host=?", vals[1]):
-                raise DeviceError(f"{vals[1]} is already in the list")
-            sv.db.run(f"INSERT INTO devices({COLS}) VALUES(?,?,?,?,?,?,?,?,?,?)", *vals)
+            (host, port), (public, public_port) = split_port(r.get("ip") or r.get("host") or ""), split_port(r.get("public ip") or "")
+            vals = clean_device(sv, {"name": r.get("name"), "host": host, "ssh_port": port, "public_host": public, "public_ssh_port": public_port,
+                                     "kind": kind, "site": r.get("site"), "login_id": names[r["login"].lower()], "notes": r.get("notes")})
+            if clash := duplicate(sv, vals):
+                raise DeviceError(f"{clash} is already in the list")
+            sv.db.run(f"INSERT INTO devices({COLS}) VALUES({MARKS})", *vals)
             added += 1
         except DeviceError as e:
             problems.append(f"Line {n}: {e}")
@@ -340,7 +430,7 @@ async def scan(req):
 @allow("viewer")
 async def status(req):
     sv, dev = req.app["sv"], req.app["sv"].device(dev_id(req))
-    out = await sv.driver(dev).status()
+    out = await (await sv.connect(dev["id"]))[1].status()
     sv.up[dev["id"]] = {"up": True, "ms": (sv.up.get(dev["id"]) or {}).get("ms"), "at": time.time()}
     return web.json_response(out)
 
@@ -349,7 +439,7 @@ async def status(req):
 @allow("viewer")
 async def links(req):
     sv = req.app["sv"]
-    return web.json_response(await sv.driver(sv.device(dev_id(req))).links())
+    return web.json_response(await (await sv.connect(dev_id(req)))[1].links())
 
 
 @routes.get("/api/devices/{id}/menu")
@@ -358,7 +448,7 @@ async def menu(req):
     sv, dev = req.app["sv"], req.app["sv"].device(dev_id(req))
     if dev["kind"] != "mikrotik":
         return fail("Menus are only for MikroTik devices.")
-    rows = (await sv.driver(dev).menu(req.query["path"]))[-500:]
+    rows = (await (await sv.connect(dev["id"]))[1].menu(req.query["path"]))[-500:]
     return web.json_response([hide_secrets(r) for r in rows] if req["user"]["role"] == "viewer" else rows)
 
 
@@ -405,6 +495,7 @@ async def webpage(req):
     sv, dev = req.app["sv"], req.app["sv"].device(dev_id(req))
     if sv.s.demo:
         return fail("Demo devices don't have a web page of their own. Real ones open here.")
+    dev, _ = await sv.connect(dev["id"])
     port = await req.app["pages"].lend(dev, req["session"])
     sv.db.audit(who(req), "Opened the device's web page", dev)
     return web.json_response({"port": port})

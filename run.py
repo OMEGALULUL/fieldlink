@@ -3,8 +3,8 @@
 import argparse, os, secrets, socket, sys, tempfile
 from pathlib import Path
 
-if sys.version_info < (3, 11):
-    sys.exit("FieldLink needs Python 3.11 or newer.")
+if sys.version_info < (3, 10):
+    sys.exit("FieldLink needs Python 3.10 or newer.")
 
 from aiohttp import web
 

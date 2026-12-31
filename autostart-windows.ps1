@@ -24,6 +24,6 @@ $how = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -RestartCount 999 -Res
 Register-ScheduledTask -TaskName 'FieldLink' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $who -Settings $how -Force | Out-Null
 
 Get-NetFirewallRule -DisplayName 'FieldLink' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-New-NetFirewallRule -DisplayName 'FieldLink' -Direction Inbound -Protocol TCP -LocalPort @('8443', '8801-8810') -Action Allow -Profile Private, Domain | Out-Null
+New-NetFirewallRule -DisplayName 'FieldLink' -Direction Inbound -Protocol TCP -LocalPort @('8450', '8801-8810') -Action Allow -Profile Private, Domain | Out-Null
 Start-ScheduledTask -TaskName 'FieldLink'
 Write-Host 'Done. Close the start-windows.bat window if it is still open, then restart the PC once to check it comes back by itself.'

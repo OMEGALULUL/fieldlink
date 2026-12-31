@@ -8,7 +8,7 @@ Techs open FieldLink on their phones. It runs on a server in your office, and th
 
 ## 1. Try the demo
 
-Needs Python 3.11 or newer.
+Needs Python 3.10 or newer.
 
 - Windows: double-click `try-demo-windows.bat`
 - Linux: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python run.py --demo`
@@ -25,9 +25,11 @@ The server must stay on, have a fixed IP address, and be able to reach the anten
 3. Run `start-windows.bat`. Open the address it shows and create the admin account with the setup code from that window.
 4. Right-click `autostart-windows.ps1`, *Run with PowerShell*. It now starts with Windows, and the firewall is opened on private networks.
 
-**Linux** (Debian 12, Ubuntu 24.04 or later)
+**Linux** (Debian 12, Ubuntu 22.04 or later)
 1. `sudo bash install-linux.sh`
 2. Create the admin account with the setup code it prints.
+
+To update later, unzip the new version and run the same script. Users, devices and settings stay.
 
 ## 3. Let the phones in, through a VPN
 
@@ -39,14 +41,14 @@ If the office router is a MikroTik on RouterOS 7 with a public IP address, WireG
     /ip address add address=10.10.0.1/24 interface=techs
     /interface wireguard peers add interface=techs public-key="PHONE-PUBLIC-KEY" allowed-address=10.10.0.2/32 comment="Sam phone"
     /ip firewall filter add chain=forward action=drop in-interface=techs place-before=0
-    /ip firewall filter add chain=forward action=accept in-interface=techs dst-address=SERVER-IP protocol=tcp dst-port=8443,8801-8810 place-before=0
+    /ip firewall filter add chain=forward action=accept in-interface=techs dst-address=SERVER-IP protocol=tcp dst-port=8450,8801-8810 place-before=0
     /ip firewall filter add chain=input action=accept protocol=udp dst-port=13231 place-before=0
 
 In the WireGuard app on each phone: address `10.10.0.2/32` (a different one per phone), endpoint `OFFICE-PUBLIC-IP:13231`, allowed IPs `SERVER-IP/32`, and the router's public key from `/interface wireguard print`. If a phone is lost, remove its peer and switch off its user.
 
-These rules let phones reach FieldLink and nothing else. If you already have a VPN, allow TCP 8443 and 8801-8810 to the server. No public IP? A VPN that doesn't need one, such as Tailscale or ZeroTier, works too.
+These rules let phones reach FieldLink and nothing else. If you already have a VPN, allow TCP 8450 and 8801-8810 to the server. No public IP? A VPN that doesn't need one, such as Tailscale or ZeroTier, works too.
 
-On the phone, open `https://SERVER-IP:8443` and use *Add to Home Screen*. *More > Remove the browser warning* installs the certificate.
+On the phone, open `https://SERVER-IP:8450` and use *Add to Home Screen*. *More > Remove the browser warning* installs the certificate.
 
 ## 4. Prepare the devices
 
@@ -60,14 +62,34 @@ The plain API sends its password unencrypted between the server and the router. 
 
 **Ubiquiti.** On the antenna's web page, *Services*, switch on SSH with password login. Covers airMAX M (airOS 6) and AC (airOS 8). UniFi, airFiber, LTU, EdgeRouter and UISP cloud management are not supported.
 
+**On a public IP address.** Both kinds work, but the device's own firewall has to let your office in. Let in *only* your office's public address, never everyone.
+
+MikroTik, reached over the encrypted API and SSH:
+
+    /ip service set api-ssl disabled=no address=OFFICE-PUBLIC-IP/32
+    /ip service set ssh disabled=no address=OFFICE-PUBLIC-IP/32
+    /ip firewall filter add chain=input action=accept protocol=tcp dst-port=8729,22 src-address=OFFICE-PUBLIC-IP place-before=0
+
+If the router is also managed on the inside, list both addresses: `address=SERVER-IP/32,OFFICE-PUBLIC-IP/32`. The same goes for the user's `address=`.
+
+Ubiquiti, reached over SSH (and https for its web page): airOS can't limit SSH to one address by itself, so do it on the router in front of it. Old airOS versions open to the whole internet have been taken over by worms; update them.
+
+Several antennas behind one public address need a port forward each, for example 2221 to the first one's port 22. Type `PUBLIC-IP:2221` to reach it.
+
+FieldLink refuses to send a password unencrypted to a public address. You can override that per device under *Ports*, but don't unless you must. The encryption hides the password from anyone listening, but RouterOS without a certificate can't prove its identity, so a VPN to the router is still safer.
+
 ## 5. Add everything
 
-In *More*: save your device logins, then *Scan a range*, *Add a device*, or *Import a list*. Add a user for each tech, so the log shows who did what.
+**Just need to get into one antenna?** Any tech can tap *Connect to an address*, type its public or internal IP and its username and password, and gets the full app for it. FieldLink works out whether it is a MikroTik or a Ubiquiti. It disappears a day after it was last used unless someone taps *Save to the list*.
+
+A device can have an internal and a public address. The internal one is used whenever it answers, and the public one otherwise.
+
+For the rest, in *More*: save your device logins, then *Scan a range*, *Add a device*, or *Import a list*. Add a user for each tech, so the log shows who did what.
 
 | Role | Can do |
 |---|---|
 | Viewer | See status and signal |
-| Tech | Change settings, console, restart, backups, see device logins |
+| Tech | Connect to any address, change settings, console, restart, backups, see device logins |
 | Admin | All of that, plus devices, logins and users |
 
 ## 6. Auto-undo, and the bench test

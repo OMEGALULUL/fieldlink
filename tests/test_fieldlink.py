@@ -98,7 +98,7 @@ def test_router_undoes_itself_and_address_follows(tmp_path):
         id = add(sv, "mikrotik", (await RouterWire(m).start()).port)
         addr = m.t["/ip/address"][0][".id"]
         r = await sv.menu_write(id, "sam", "/ip/address", "set", addr, {"address": "127.0.0.9/24"}, True, 2)
-        assert sv.device(id)["host"] == "127.0.0.9" and r["pending"]["old_host"] == "127.0.0.1"
+        assert sv.device(id)["host"] == "127.0.0.9" and r["pending"]["old_host"] == '{"host": "127.0.0.1"}'
         assert await until(lambda: m.reboots == 1)
         assert m.t["/ip/address"][0]["address"] == "127.0.0.1/24"
         await asyncio.sleep(.1)
@@ -253,6 +253,15 @@ def test_api_roles_and_webpage(tmp_path):
             for path in ("menu", "console", "config", "reboot", "keep", "reveal", "webpage"):
                 assert (await vic.post(base + f"/api/devices/{id}/{path}", json={}, headers=H)).status == 403, path
             assert (await tom.get(base + "/api/users")).status == 403 and (await tom.post(base + "/api/devices", json={}, headers=H)).status == 403
+            assert (await vic.post(base + "/api/connect", json={"address": "1.2.3.4"}, headers=H)).status == 403
+            for bad in ({"address": "a b"}, {"address": ""}, {"address": "10.0.0.1", "username": ""}, {"address": "10.0.0.1", "username": "x", "api_port": 99999}):
+                assert (await tom.post(base + "/api/connect", json=bad, headers=H)).status in (400, 409), bad
+            r2 = await ann.post(base + "/api/devices", json={"name": "P", "host": "41.0.0.5", "ssh_port": 2222, "kind": "airos", "login_id": 2}, headers=H)
+            new, listed = (await r2.json())["id"], (await (await ann.get(base + "/api/devices")).json())["devices"]
+            p = next(x for x in listed if x["id"] == new)
+            assert (p["host"], p["public_host"], p["public_ssh_port"], p["via"], p["address"]) == ("", "41.0.0.5", 2222, "public", "41.0.0.5") and "host_key" not in p
+            assert (await ann.post(base + "/api/devices", json={"name": "Q", "public_host": "41.0.0.5", "public_ssh_port": 2223, "kind": "airos", "login_id": 2}, headers=H)).status == 200
+            assert (await ann.post(base + "/api/devices", json={"name": "Q", "public_host": "41.0.0.5", "public_ssh_port": 2223, "kind": "airos", "login_id": 2}, headers=H)).status == 400
             assert "password" not in str(await (await ann.get(base + "/api/logins")).json())
             r1 = await ann.post(base + "/api/import", json={"csv": "name,ip,type,login,site\nA,10.0.0.1,ubiquiti,ub,S\nB,10.0.0.2,mikrotik,nope,S\n"}, headers=H)
             got = await r1.json(); assert got["added"] == 1 and len(got["problems"]) == 1
@@ -273,6 +282,108 @@ def test_api_roles_and_webpage(tmp_path):
             assert codes[:6] == [403] * 6 and codes[-1] == 409
         await r.cleanup(); await dr.cleanup()
     run(go())
+
+
+def anonymous_tls():
+    """What a RouterOS api-ssl service without a certificate offers."""
+    import ssl
+    from cryptography.hazmat.primitives.asymmetric import dh
+    from cryptography.hazmat.primitives.serialization import Encoding, ParameterFormat
+    import tempfile
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(dh.generate_parameters(2, 1024).parameter_bytes(Encoding.PEM, ParameterFormat.PKCS3)); f.flush()
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_ciphers("ADH:@SECLEVEL=0")
+        ctx.load_dh_params(f.name)
+    return ctx
+
+
+def pretend_loopback_is_internet(monkeypatch):
+    from app import routeros, web as web_mod, webpage
+    for mod in (service_mod, routeros, web_mod, webpage):
+        monkeypatch.setattr(mod, "is_public", lambda h: h == "127.0.0.1")
+
+
+def test_connect_by_public_address(tmp_path, monkeypatch):
+    pretend_loopback_is_internet(monkeypatch)
+
+    async def go():
+        sv = make(tmp_path)
+        logins = lambda: sv.db.one("SELECT count(*) n FROM logins")["n"]
+        # MikroTik, encrypted without a certificate
+        m = RouterModel(tables(), boot=.3)
+        w = await RouterWire(m).start(anonymous_tls())
+        r = await sv.quick_connect("tom", "127.0.0.1", "mikrotik", None, "admin", "pw", ssh_port=1, api_port=w.port)
+        d = sv.device(r["id"])
+        assert (d["via"], d["internal_host"], d["public_host"], d["api_tls"], d["name"]) == ("public", "", "127.0.0.1", 1, "R1") and d["temp_until"]
+        await sv.menu_write(r["id"], "tom", "/interface/wireless", "set", m.t["/interface/wireless"][0][".id"], {"ssid": "Far"}, True, 5)
+        await sv.keep(r["id"], "tom")
+        assert m.t["/interface/wireless"][0]["ssid"] == "Far"
+        # MikroTik offering only the plain API: refused before any password leaves, unless allowed
+        plain = await RouterWire(RouterModel(tables())).start()
+        with pytest.raises(DeviceError, match="isn't encrypted"):
+            await sv.quick_connect("tom", "127.0.0.1", "mikrotik", None, "admin", "pw", ssh_port=2, api_port=plain.port)
+        assert plain.logins == 0
+        ok = await sv.quick_connect("tom", "127.0.0.1", "mikrotik", None, "admin", "pw", ssh_port=2, api_port=plain.port, allow_plain=True)
+        assert sv.device(ok["id"])["allow_plain"] and plain.logins == 1
+        sv.db.run("UPDATE devices SET allow_plain=0, host=public_host, public_host='', api_port=public_api_port WHERE id=?", ok["id"]); sv.forget_all()
+        with pytest.raises(DeviceError, match="isn't encrypted"):  # same rule when it was saved as an internal address
+            await sv.driver(sv.device(ok["id"])).status()
+        # Ubiquiti, recognised by itself
+        box = await AirBox(tmp_path / "box", aircfg("Farm 9", "Test", "10.9.9.9", "5805", "20", "managed")).start(version="dropbear_2019.78")
+        before = logins()
+        with pytest.raises(DeviceError, match="refused the login"):
+            await sv.quick_connect("tom", "127.0.0.1", "", None, "ubnt", "wrong", ssh_port=box.port)
+        assert logins() == before and not sv.db.one("SELECT 1 FROM devices WHERE public_ssh_port=?", box.port), "a failed try leaves nothing behind"
+        u = await sv.quick_connect("tom", "127.0.0.1", "", None, "ubnt", "pw", ssh_port=box.port)
+        d = sv.device(u["id"])
+        assert d["kind"] == "airos" and d["name"] == "Farm 9" and d["ssh_port"] == box.port
+        await sv.config_write(u["id"], "tom", (await sv.config(u["id"]))["digest"], {"radio.1.txpower": "11"}, None, True, 5)
+        await sv.keep(u["id"], "tom")
+        assert parse_cfg(box.cfg("flash.cfg"))["radio.1.txpower"] == "11"
+        again = await sv.quick_connect("sam", "127.0.0.1", "", None, "x", "y", ssh_port=box.port)
+        assert again == {"id": u["id"], "existing": True}
+        # saved ones stay, the rest go after a day together with the typed login
+        sv.save_temp(u["id"], "tom", "Farm 9 dish", "Clients")
+        assert sv.db.one("SELECT hidden FROM logins WHERE id=?", d["login_id"])["hidden"] == 0
+        sv.db.run("UPDATE devices SET temp_until=1 WHERE temp_until>0")
+        await sv.tidy_once()
+        assert [x["name"] for x in sv.db.all("SELECT name FROM devices")] == ["Farm 9 dish"] and logins() == before - 1
+        with pytest.raises(DeviceError, match="Nothing answer"):
+            await sv.quick_connect("tom", "127.0.0.1", "", None, "a", "b", ssh_port=1, api_port=1)
+    run(go())
+
+
+def test_falls_back_to_the_other_address(tmp_path, monkeypatch):
+    pretend_loopback_is_internet(monkeypatch)
+
+    async def go():
+        sv = make(tmp_path)
+        box = await AirBox(tmp_path / "box", aircfg("Farm 9", "Test", "127.0.0.9", "5805", "20", "managed")).start()
+        id = sv.db.run("INSERT INTO devices(name,host,ssh_port,public_host,public_ssh_port,kind,login_id) VALUES('F','127.0.0.9',?,'127.0.0.1',?,'airos',2)", box.port, box.port)
+        assert sv.device(id)["via"] == "internal"
+        dev, drv = await sv.connect(id)  # nothing listens on .9
+        assert dev["via"] == "public" and (await drv.status())["name"] == "Farm 9"
+        # changing the antenna's own (internal) IP while connected through the public one
+        await sv.config_write(id, "tom", (await sv.config(id))["digest"], {"netconf.3.ip": "127.0.0.8"}, None, True, 5)
+        assert (sv.device(id)["internal_host"], sv.device(id)["public_host"]) == ("127.0.0.8", "127.0.0.1")
+        await sv.undo(id, "tom")
+        assert sv.device(id)["internal_host"] == "127.0.0.9"
+    run(go())
+
+
+def test_old_database_is_upgraded(tmp_path):
+    import sqlite3
+    c = sqlite3.connect(tmp_path / "f.db")
+    c.executescript("""CREATE TABLE logins(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL);
+        CREATE TABLE devices(id INTEGER PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, kind TEXT NOT NULL, site TEXT NOT NULL DEFAULT '', login_id INTEGER NOT NULL REFERENCES logins(id),
+        ssh_port INTEGER NOT NULL DEFAULT 22, api_port INTEGER NOT NULL DEFAULT 8728, api_tls INTEGER NOT NULL DEFAULT 0, web_port INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '', host_key TEXT NOT NULL DEFAULT '');
+        INSERT INTO logins VALUES(1,'a','b','c'); INSERT INTO devices(name,host,kind,login_id) VALUES('Old','10.0.0.1','airos',1);""")
+    c.commit(); c.close()
+    for _ in range(2):
+        d = DB(tmp_path / "f.db").one("SELECT * FROM devices")
+        assert d["name"] == "Old" and d["public_host"] == "" and d["public_api_port"] == 8729
 
 
 def test_certificate_is_trusted_through_ca(tmp_path):

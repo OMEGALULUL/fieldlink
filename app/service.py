@@ -1,10 +1,10 @@
 """Everything the app can do to a device, independent of the web pages in front of it."""
-import asyncio, ipaddress, re, secrets, time
+import asyncio, ipaddress, json, re, secrets, socket, time
 
 from . import airos
 from .airos import AirOS
-from .common import DB, DeviceError, DeviceTimeout, Settings, Vault, hide_in_text, hide_secrets
-from .routeros import RouterOS
+from .common import DB, DeviceError, DeviceTimeout, Settings, Vault, hide_in_text, hide_secrets, is_public
+from .routeros import PLAIN_REFUSED, RouterOS, api_tls
 
 READ_ONLY = re.compile(r"^\s*(:?put\b|:?log\b|/?(interface|ip|ipv6|routing|system|tool|queue|ppp|user|file|log|certificate|export|ping)[^;{}\[\]\n]*"
                        r"\b(print|export|monitor|ping|traceroute)\b[^;{}\[\]\n]*$|/?(export|ping)\b[^;{}\[\]\n]*$)", re.I)
@@ -16,12 +16,13 @@ def is_risky(kind, command) -> bool:
 
 
 MINUTE = 60
+DAY = 86400
 
 
 class Service:
     def __init__(self, s: Settings, db: DB, vault: Vault):
         self.s, self.db, self.vault = s, db, vault
-        self.drivers, self.locks, self.up = {}, {}, {}
+        self.drivers, self.locks, self.up, self.via = {}, {}, {}, {}
         self.factories = {"mikrotik": RouterOS, "airos": AirOS}
 
     # ----- lookup -----
@@ -30,18 +31,46 @@ class Service:
         d = self.db.one("SELECT * FROM devices WHERE id=?", id)
         if not d:
             raise DeviceError("That device is no longer in the list.")
+        return self.resolve(d)
+
+    def resolve(self, d) -> dict:
+        """The device as reached right now: the address and ports of whichever side answers."""
+        d = {**d, "internal_host": d["host"], "via": "internal"}
+        if d["public_host"] and (not d["host"] or self.via.get(d["id"]) == "public"):
+            d.update(via="public", host=d["public_host"], ssh_port=d["public_ssh_port"], api_port=d["public_api_port"],
+                     web_port=d["public_web_port"], api_tls=0 if d["allow_plain"] else 1)
         return d
+
+    async def connect(self, id):
+        """Device and driver, after picking the address that answers when it has two."""
+        dev, seen = self.device(id), self.up.get(id)
+        if dev["internal_host"] and dev["public_host"] and not (seen and seen["up"] and time.time() - seen["at"] < 2 * self.s.check_every):
+            await self.check(dev, asyncio.Semaphore(1), tries=1)
+            dev = self.device(id)
+        if dev["temp_until"] and dev["temp_until"] < time.time() + DAY - 3600:
+            self.db.run("UPDATE devices SET temp_until=? WHERE id=?", time.time() + DAY, id)
+        return dev, self.driver(dev)
+
+    def lost(self, id):
+        """It stopped answering, so look again (on both addresses) before the next try."""
+        d = self.db.one("SELECT host, public_host FROM devices WHERE id=?", id)
+        if d and d["host"] and d["public_host"] and id in self.up:
+            self.up[id] = {**self.up[id], "up": False}
 
     def login(self, dev) -> tuple[str, str]:
         c = self.db.one("SELECT * FROM logins WHERE id=?", dev["login_id"])
         return c["username"], self.vault.unlock(c["password"])
 
     def driver(self, dev):
-        drv = self.drivers.get(dev["id"])
+        drv, at = self.drivers.get(dev["id"]), (dev["host"], dev["ssh_port"], dev["api_port"])
+        if drv and drv.at != at:
+            self.forget(dev["id"])
+            drv = None
         if not drv:
             user, pw = self.login(dev)
             remember = lambda key: self.db.run("UPDATE devices SET host_key=? WHERE id=?", key, dev["id"])
             drv = self.drivers[dev["id"]] = self.factories[dev["kind"]](dev, user, pw, remember)
+            drv.at = at
         return drv
 
     def forget(self, id):
@@ -61,11 +90,10 @@ class Service:
 
     # ----- change, then keep or undo -----
 
-    async def change(self, dev_id, who, summary, detail, act, protect=True, minutes=None, new_host=""):
+    async def change(self, dev_id, who, summary, detail, act, protect=True, minutes=None, moves=None):
         """Run act(driver, device) with the device's own undo timer armed first."""
         async with self.lock(dev_id):
-            dev = self.device(dev_id)
-            drv = self.driver(dev)
+            dev, drv = await self.connect(dev_id)
             before = self.pending(dev_id)
             if before and time.time() > before["deadline"]:
                 raise DeviceError("The last change ran out of time and the device is going back to its old settings. Give it two minutes.")
@@ -90,20 +118,22 @@ class Service:
                     except DeviceError:
                         pass
                 raise
-            if new_host and new_host != dev["host"]:
-                self.db.run("UPDATE pending SET old_host=? WHERE device_id=? AND old_host=''", dev["host"], dev_id)
-                self.db.run("UPDATE devices SET host=? WHERE id=?", new_host, dev_id)
-                self.forget(dev_id)
+            if moves:
+                now, p = self.db.one("SELECT host, public_host FROM devices WHERE id=?", dev_id), self.pending(dev_id)
+                if p:
+                    was = {**{c: now[c] for c in moves}, **self._old_addresses(p)}
+                    self.db.run("UPDATE pending SET old_host=? WHERE device_id=?", json.dumps(was), dev_id)
+                self._set_addresses(dev_id, moves)
             self.db.audit(who, summary, dev, detail)
             return {"answered": answered, "output": output, "pending": self.pending(dev_id)}
 
     async def keep(self, dev_id, who):
         async with self.lock(dev_id):
-            dev, p = self.device(dev_id), self.pending(dev_id)
+            (dev, drv), p = await self.connect(dev_id), self.pending(dev_id)
             if not p:
                 raise DeviceError("There is nothing waiting to be kept on this device.")
             try:
-                kept = await self.driver(dev).keep(p["token"])
+                kept = await drv.keep(p["token"])
             except DeviceTimeout:
                 raise DeviceTimeout("The device isn't answering, so the change can't be kept yet. If it stays unreachable it will undo itself.")
             self.db.run("DELETE FROM pending WHERE device_id=?", dev_id)
@@ -114,37 +144,53 @@ class Service:
 
     async def undo(self, dev_id, who):
         async with self.lock(dev_id):
-            dev, p = self.device(dev_id), self.pending(dev_id)
+            (dev, drv), p = await self.connect(dev_id), self.pending(dev_id)
             if not p:
                 raise DeviceError("There is nothing to undo on this device.")
             try:
-                await self.driver(dev).undo(p["token"])
+                await drv.undo(p["token"])
             except DeviceTimeout:
                 raise DeviceTimeout("The device isn't answering right now. Try again in a moment, or leave it: it undoes itself when the clock runs out.")
             self.db.run("DELETE FROM pending WHERE device_id=?", dev_id)
             self._went_back(dev, p, who)
 
     def _went_back(self, dev, p, who="Auto-undo"):
-        if p["old_host"]:
-            self.db.run("UPDATE devices SET host=? WHERE id=?", p["old_host"], dev["id"])
-        self.forget(dev["id"])
+        self._set_addresses(dev["id"], self._old_addresses(p))
         self.db.audit(who, "Changes undone", dev, p["summary"])
+
+    @staticmethod
+    def _old_addresses(p) -> dict:
+        try:
+            return json.loads(p["old_host"] or "{}")
+        except ValueError:
+            return {"host": p["old_host"]}  # written by version 1.0
+
+    def _set_addresses(self, id, values):
+        for col in ("host", "public_host"):
+            if col in values:
+                self.db.run(f"UPDATE devices SET {col}=? WHERE id=?", values[col], id)
+        self.forget(id)
+
+    @staticmethod
+    def _moves(dev, old, new) -> dict:
+        """Which of the device's saved addresses follow when it changes its own IP from old to new."""
+        return {c: new for c, v in (("host", dev["internal_host"]), ("public_host", dev["public_host"])) if old and v == old and new != old}
 
     # ----- MikroTik menus -----
 
     async def menu_write(self, dev_id, who, path, action, item, values, protect, minutes):
-        dev = self.device(dev_id)
+        dev, drv = await self.connect(dev_id)
         if dev["kind"] != "mikrotik":
             raise DeviceError("Menus are only for MikroTik devices.")
-        old, new_host = {}, ""
+        old, moves = {}, {}
         if item:
-            old = next((r for r in await self.driver(dev).menu(path) if r.get(".id") == item), None)
+            old = next((r for r in await drv.menu(path) if r.get(".id") == item), None)
             if old is None:
                 raise DeviceError("That item is no longer on the router. Reload the list.")
-        if path == "/ip/address" and action == "set" and old.get("address", "").split("/")[0] == dev["host"] and "address" in values:
-            new_host = values["address"].split("/")[0]
+        if path == "/ip/address" and action == "set" and "address" in values:
+            moves = self._moves(dev, old.get("address", "").split("/")[0], values["address"].split("/")[0])
             try:
-                ipaddress.IPv4Address(new_host)
+                [ipaddress.IPv4Address(ip) for ip in moves.values()]
             except ValueError:
                 raise DeviceError("That isn't a valid IP address.")
         verb = {"set": "Changed", "add": "Added to", "remove": "Removed from", "enable": "Enabled in", "disable": "Disabled in"}.get(action, action)
@@ -153,7 +199,7 @@ class Service:
                   "was": hide_secrets({k: old[k] for k in values if k in old} if action != "remove" else
                                       {k: v for k, v in old.items() if k != ".id"})}
         return await self.change(dev_id, who, f"{verb} {path}{' ' + name if name else ''}", detail,
-                                 lambda drv, _: drv.write(path, action, item, values), protect, minutes, new_host)
+                                 lambda drv, _: drv.write(path, action, item, values), protect, minutes, moves)
 
     # ----- airOS config -----
 
@@ -162,7 +208,7 @@ class Service:
         if dev["kind"] != "airos":
             raise DeviceError("The config editor is only for Ubiquiti devices.")
         async with self.lock(dev_id):
-            text = await self.driver(dev).read_config()
+            text = await (await self.connect(dev_id))[1].read_config()
         return {"text": text, "digest": airos.digest(text), "fields": airos.fields(airos.parse_cfg(text))}
 
     async def config_write(self, dev_id, who, base, values, text, protect, minutes):
@@ -180,11 +226,14 @@ class Service:
         diff = airos.cfg_changes(now["text"], text)
         if not diff:
             raise DeviceError("Nothing is different from what the antenna already has.")
-        new_host = next((v for k, v in diff.items() if re.fullmatch(r"netconf\.\d+\.ip", k) and cfg.get(k) == dev["host"] and v != "(removed)"), "")
+        moves = {}
+        for k, v in diff.items():
+            if re.fullmatch(r"netconf\.\d+\.ip", k) and v != "(removed)":
+                moves.update(self._moves(dev, cfg.get(k), v))
         self.store_backup(dev, now["text"], "Before a change")
         keys = ", ".join(list(diff)[:3]) + (f" and {len(diff) - 3} more" if len(diff) > 3 else "")
         detail = {"set": hide_secrets(diff), "was": hide_secrets({k: cfg.get(k, "(not set)") for k in diff})}
-        return await self.change(dev_id, who, f"Changed {keys}", detail, lambda drv, _: drv.apply(text), protect, minutes, new_host)
+        return await self.change(dev_id, who, f"Changed {keys}", detail, lambda drv, _: drv.apply(text), protect, minutes, moves)
 
     # ----- console, reboot, backups -----
 
@@ -199,14 +248,14 @@ class Service:
             return await self.change(dev_id, who, f"Ran: {shown[:120]}", shown, lambda drv, _: drv.console(command))
         self.db.audit(who, f"Ran: {shown[:120]}", dev, shown)
         async with self.lock(dev_id):
-            return {"answered": True, "output": await self.driver(dev).console(command), "pending": self.pending(dev_id)}
+            return {"answered": True, "output": await (await self.connect(dev_id))[1].console(command), "pending": self.pending(dev_id)}
 
     async def reboot(self, dev_id, who):
         if self.pending(dev_id):
             raise DeviceError("Keep or undo the waiting change before rebooting.")
         dev = self.device(dev_id)
         async with self.lock(dev_id):
-            await self.driver(dev).reboot()
+            await (await self.connect(dev_id))[1].reboot()
         self.db.audit(who, "Rebooted", dev)
 
     def store_backup(self, dev, text, reason) -> bool:
@@ -222,7 +271,7 @@ class Service:
     async def backup(self, dev_id, who, reason="Taken by hand") -> bool:
         dev = self.device(dev_id)
         async with self.lock(dev_id):
-            text = await self.driver(dev).backup()
+            text = await (await self.connect(dev_id))[1].backup()
         new = self.store_backup(dev, text, reason)
         if who:
             self.db.audit(who, "Took a backup" if new else "Took a backup (no difference from the last one)", dev)
@@ -230,20 +279,27 @@ class Service:
 
     # ----- background work -----
 
-    async def check(self, dev, limit):
-        port = dev["api_port"] if dev["kind"] == "mikrotik" else dev["ssh_port"]
+    @staticmethod
+    def endpoints(d):
+        """Addresses to try, internal first. Takes a row straight from the database."""
+        mk = d["kind"] == "mikrotik"
+        out = [("internal", d["host"], d["api_port"] if mk else d["ssh_port"])] if d["host"] else []
+        return out + ([("public", d["public_host"], d["public_api_port"] if mk else d["public_ssh_port"])] if d["public_host"] else [])
+
+    async def check(self, dev, limit, tries=2):
+        id, d = dev["id"], self.db.one("SELECT * FROM devices WHERE id=?", dev["id"])
+        if not d:
+            return
         async with limit:
-            start = time.monotonic()
-            for attempt in range(2):
-                try:
-                    _, w = await asyncio.wait_for(asyncio.open_connection(dev["host"], port), 4)
-                    w.close()
-                    self.up[dev["id"]] = {"up": True, "ms": round(1000 * (time.monotonic() - start)), "at": time.time()}
-                    return
-                except (OSError, asyncio.TimeoutError):
+            for _ in range(tries):
+                for via, host, port in self.endpoints(d):
                     start = time.monotonic()
-            seen = self.up.get(dev["id"], {})
-            self.up[dev["id"]] = {"up": False, "ms": None, "at": seen.get("at")}
+                    if await opens(host, port, 4):
+                        self.up[id] = {"up": True, "ms": round(1000 * (time.monotonic() - start)), "at": time.time()}
+                        if self.via.get(id) != via and not (self.lock(id).locked() and tries > 1):
+                            self.via[id] = via  # but never switch sides under a change that is being sent
+                        return
+        self.up[id] = {"up": False, "ms": None, "at": self.up.get(id, {}).get("at")}
 
     async def check_all(self):
         limit = asyncio.Semaphore(50)
@@ -265,6 +321,8 @@ class Service:
             if idle > 90 and not self.lock(id).locked():
                 self.forget(id)
         self.db.run("DELETE FROM sessions WHERE expires < ?", time.time())
+        for d in self.db.all("SELECT id FROM devices WHERE temp_until>0 AND temp_until<? AND id NOT IN (SELECT device_id FROM pending)", time.time()):
+            self.drop_device(d["id"])
 
     async def tidy_forever(self):
         while True:
@@ -289,7 +347,7 @@ class Service:
                         await self.backup(d["id"], "", "Nightly")
                     except Exception:
                         failed.append(d["name"])
-            devs = self.db.all("SELECT * FROM devices")
+            devs = self.db.all("SELECT * FROM devices WHERE temp_until=0")
             await asyncio.gather(*(one(d) for d in devs))
             self.db.audit("Nightly backup", f"Backed up {len(devs) - len(failed)} of {len(devs)} devices",
                           detail="Couldn't reach: " + ", ".join(failed) if failed else "")
@@ -304,27 +362,117 @@ class Service:
             raise DeviceError("Enter a range like 10.20.0.0/24.")
         if net.num_addresses > 1024:
             raise DeviceError("That range is too big. Scan 1024 addresses (/22) or fewer at a time.")
-        have, limit = {d["host"] for d in self.db.all("SELECT host FROM devices")}, asyncio.Semaphore(100)
+        have, limit = {h for d in self.db.all("SELECT host, public_host FROM devices") for h in d.values() if h}, asyncio.Semaphore(100)
 
         async def probe(ip):
             async with limit:
-                banner, api = "", False
-                try:
-                    r, w = await asyncio.wait_for(asyncio.open_connection(ip, 22), 1.5)
-                    try:
-                        banner = (await asyncio.wait_for(r.readline(), 2)).decode("latin1").strip()
-                    finally:
-                        w.close()
-                except (OSError, asyncio.TimeoutError, ValueError):
-                    pass
-                if "dropbear" not in banner:
-                    try:
-                        _, w = await asyncio.wait_for(asyncio.open_connection(ip, 8728), 1.5)
-                        w.close()
-                        api = True
-                    except (OSError, asyncio.TimeoutError):
-                        pass
+                banner = await ssh_banner(ip, 22, 1.5)
+                api = "dropbear" not in banner and (await opens(ip, 8728, 1.5) or await opens(ip, 8729, 1.5))
                 kind = "mikrotik" if api or "ROSSSH" in banner else "airos" if "dropbear" in banner else ""
                 return {"host": ip, "kind": kind, "api": api, "known": ip in have} if kind else None
         found = await asyncio.gather(*(probe(str(ip)) for ip in (net.hosts() if net.prefixlen < 31 else net)))
         return [f for f in found if f]
+
+    # ----- connecting to an address someone typed -----
+
+    async def detect(self, host, kind, ssh_port, api_port, public, allow_plain) -> dict:
+        """What is at this address, and how to talk to it safely."""
+        banner = await ssh_banner(host, ssh_port, 6)
+        if not kind:
+            if "dropbear" in banner:
+                kind = "airos"
+            elif "ROSSSH" in banner or any(await asyncio.gather(*(opens(host, p, 5) for p in {api_port or 8729, 8728, 8291}))):
+                kind = "mikrotik"
+            elif banner:
+                raise DeviceError("Something answered, but it doesn't look like a MikroTik or Ubiquiti. If you know what it is, pick the type yourself.")
+            else:
+                raise DeviceTimeout(f"Nothing answered at {host}. Check the address and that the device is on. "
+                                    + ("On a public address, its firewall must also let your office in (SSH, or api-ssl for a MikroTik)." if public else ""))
+        if kind == "airos":
+            if not banner:
+                raise DeviceTimeout(f"Nothing answered on SSH port {ssh_port}. Switch on SSH under Services on the antenna's web page"
+                                    + (", and let your office's address through to it." if public else "."))
+            return {"kind": kind, "api_port": 8729 if public else 8728, "api_tls": 0}
+        for port in [api_port] if api_port else [8729, 8728]:
+            if (api_port or port == 8729) and await opens(host, port, 6, tls=True):
+                return {"kind": kind, "api_port": port, "api_tls": 1}
+            if (api_port or port == 8728) and await opens(host, port, 5):
+                if public and not allow_plain:
+                    raise DeviceError(PLAIN_REFUSED)
+                return {"kind": kind, "api_port": port, "api_tls": 0}
+        raise DeviceTimeout("The MikroTik's API isn't answering. On the router, switch on api-ssl (/ip service set api-ssl disabled=no)"
+                            + (" and let your office's address through its firewall on port 8729." if public else "."))
+
+    async def quick_connect(self, who, host, kind="", login_id=None, username="", password="", ssh_port=22, api_port=0, web_port=0, allow_plain=False):
+        same = self.db.one("SELECT id FROM devices WHERE (host=? AND ssh_port=?) OR (public_host=? AND public_ssh_port=?) ORDER BY temp_until LIMIT 1",
+                           host, ssh_port, host, ssh_port)
+        if same:
+            return {"id": same["id"], "existing": True}
+        public = await leads_outside(host)
+        found = await self.detect(host, kind, ssh_port, api_port, public, allow_plain)
+        if not login_id:
+            login_id = self.db.run("INSERT INTO logins(name,username,password,hidden) VALUES(?,?,?,1)",
+                                   f"Typed for {host} ({secrets.token_hex(3)})", username, self.vault.lock(password))
+        side = "public_" if public else ""
+        id = self.db.run(f"INSERT INTO devices(name,host,public_host,kind,login_id,{side}ssh_port,{side}api_port,{side}web_port,api_tls,allow_plain,temp_until) "
+                         "VALUES(?,?,?,?,?,?,?,?,?,?,?)", host, "" if public else host, host if public else "", found["kind"], login_id,
+                         ssh_port, found["api_port"], web_port, 0 if public else found["api_tls"], 1 if public and allow_plain and not found["api_tls"] else 0, time.time() + DAY)
+        try:
+            dev, drv = await self.connect(id)
+            name = (await drv.status()).get("name") or host
+        except Exception:
+            self.drop_device(id)
+            raise
+        self.db.run("UPDATE devices SET name=? WHERE id=?", name[:80], id)
+        self.up[id] = {"up": True, "ms": None, "at": time.time()}
+        self.db.audit(who, "Connected by address", self.device(id), {"address": host})
+        return {"id": id, "existing": False}
+
+    def save_temp(self, id, who, name, site):
+        dev = self.device(id)
+        if not dev["temp_until"]:
+            raise DeviceError("This device is already in the list.")
+        name = name.strip()[:80] or dev["host"]
+        self.db.run("UPDATE devices SET temp_until=0, name=?, site=? WHERE id=?", name, site.strip()[:80], id)
+        label = f"{name} login"
+        if self.db.one("SELECT 1 FROM logins WHERE name=? AND id<>?", label, dev["login_id"]):
+            label += f" {id}"
+        self.db.run("UPDATE logins SET hidden=0, name=? WHERE id=? AND hidden=1", label, dev["login_id"])
+        self.db.audit(who, "Saved device", self.device(id), {"address": dev["host"]})
+
+    def drop_device(self, id):
+        self.forget(id)
+        self.db.run("DELETE FROM devices WHERE id=?", id)
+        self.db.run("DELETE FROM logins WHERE hidden=1 AND id NOT IN (SELECT login_id FROM devices)")
+        for memory in (self.up, self.via, self.locks):
+            memory.pop(id, None)
+
+
+# ---------- looking at an address without logging in ----------
+
+async def opens(host, port, wait, tls=False) -> bool:
+    try:
+        _, w = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=api_tls() if tls else None), wait)
+        w.close()
+        return True
+    except (OSError, asyncio.TimeoutError):
+        return False
+
+
+async def ssh_banner(host, port, wait) -> str:
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection(host, port), wait)
+        try:
+            return (await asyncio.wait_for(r.readline(), wait)).decode("latin1").strip()
+        finally:
+            w.close()
+    except (OSError, asyncio.TimeoutError, ValueError):
+        return ""
+
+
+async def leads_outside(host) -> bool:
+    try:
+        found = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        raise DeviceError(f"There is no address called {host}. Check the spelling.")
+    return any(is_public(f[4][0]) for f in found)

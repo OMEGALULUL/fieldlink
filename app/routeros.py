@@ -1,7 +1,7 @@
 """MikroTik driver: the RouterOS API (works on v6 and v7) plus SSH for the console and exports."""
 import asyncio, hashlib, re, ssl, time
 
-from .common import DeviceError, DeviceTimeout
+from .common import DeviceError, DeviceTimeout, is_public
 from .sshlink import SSHLink
 
 PATH_RE = re.compile(r"^(/[a-z0-9][a-z0-9-]*)+$")
@@ -63,11 +63,25 @@ def first_number(v):
     return float(m[0]) if m else None
 
 
+PLAIN_REFUSED = ("This is a public address and the router's plain API isn't encrypted, so its password could be read along the way. "
+                 "Switch on api-ssl on the router (/ip service set api-ssl disabled=no) and use port 8729.")
+
+
+def api_tls():
+    """RouterOS without a certificate offers only anonymous encryption, which OpenSSL hides unless asked."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    ctx.minimum_version, ctx.maximum_version = ssl.TLSVersion.TLSv1, ssl.TLSVersion.TLSv1_2
+    ctx.set_ciphers("ALL:ADH:@SECLEVEL=0")
+    return ctx
+
+
 class RouterOS:
     kind = "mikrotik"
 
     def __init__(self, dev, username, password, on_new_key=None):
         self.host, self.port, self.tls = dev["host"], dev["api_port"], bool(dev["api_tls"])
+        self.allow_plain = bool(dev.get("allow_plain"))
         self.username, self.password = username, password
         self.ssh = SSHLink(dev["host"], dev["ssh_port"], username, password, dev["host_key"], on_new_key)
         self.r = self.w = None
@@ -76,17 +90,16 @@ class RouterOS:
     # ----- API plumbing -----
 
     async def _connect(self):
-        ctx = None
-        if self.tls:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
-            ctx.minimum_version, ctx.maximum_version = ssl.TLSVersion.TLSv1, ssl.TLSVersion.TLSv1_2
-            ctx.set_ciphers("ALL:ADH:@SECLEVEL=0")
         try:
-            self.r, self.w = await asyncio.wait_for(asyncio.open_connection(self.host, self.port, ssl=ctx), 8)
+            self.r, self.w = await asyncio.wait_for(asyncio.open_connection(self.host, self.port, ssl=api_tls() if self.tls else None), 8)
+        except ssl.SSLError:
+            raise DeviceError(f"The router answered on port {self.port}, but not with an encrypted API. Check the API port under Edit device.")
         except (asyncio.TimeoutError, OSError):
             raise DeviceTimeout(f"No answer from {self.host} on API port {self.port}. "
                                 "Check that the router is up and that IP > Services has the API switched on.")
+        if not self.tls and not self.allow_plain and is_public((self.w.get_extra_info("peername") or [""])[0]):
+            self._close()
+            raise DeviceError(PLAIN_REFUSED)
         try:
             done = await self._raw(["/login", f"=name={self.username}", f"=password={self.password}"], 10)
             if done[1].get("ret"):  # RouterOS older than 6.43
@@ -96,28 +109,30 @@ class RouterOS:
             self._close()
             raise DeviceError("The router refused the login. Check the saved username and password, and that the user's group allows API.")
 
-    async def _raw(self, words, timeout):
+    async def _exchange(self, words):
         rows, error = [], None
+        write_sentence(self.w, words)
+        await self.w.drain()
+        while True:
+            s = await read_sentence(self.r)
+            if not s:
+                continue
+            if s[0] == "!re":
+                rows.append(attributes(s[1:]))
+            elif s[0] == "!trap":
+                error = error or attributes(s[1:]).get("message", "unknown error")
+            elif s[0] == "!done":
+                if error:
+                    raise Trap(f"The router said: {error}")
+                return rows, attributes(s[1:])
+            elif s[0] == "!fatal":
+                self._close()
+                raise DeviceTimeout("The router closed the connection.")
+
+    async def _raw(self, words, timeout):
         try:
-            async with asyncio.timeout(timeout):
-                write_sentence(self.w, words)
-                await self.w.drain()
-                while True:
-                    s = await read_sentence(self.r)
-                    if not s:
-                        continue
-                    if s[0] == "!re":
-                        rows.append(attributes(s[1:]))
-                    elif s[0] == "!trap":
-                        error = error or attributes(s[1:]).get("message", "unknown error")
-                    elif s[0] == "!done":
-                        if error:
-                            raise Trap(f"The router said: {error}")
-                        return rows, attributes(s[1:])
-                    elif s[0] == "!fatal":
-                        self._close()
-                        raise DeviceTimeout("The router closed the connection.")
-        except (TimeoutError, OSError, asyncio.IncompleteReadError):
+            return await asyncio.wait_for(self._exchange(words), timeout)
+        except (asyncio.TimeoutError, OSError, asyncio.IncompleteReadError):
             self._close()
             raise DeviceTimeout("The router stopped answering.")
 

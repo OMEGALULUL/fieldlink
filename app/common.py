@@ -1,5 +1,5 @@
 """Settings, storage, passwords and encryption."""
-import base64, configparser, hashlib, hmac, json, os, re, secrets, sqlite3, threading, time
+import base64, configparser, hashlib, hmac, ipaddress, json, os, re, secrets, sqlite3, threading, time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,7 +20,7 @@ class DeviceTimeout(DeviceError):
 @dataclass
 class Settings:
     listen: str = "0.0.0.0"
-    port: int = 8443
+    port: int = 8450
     https: bool = True
     extra_names: list = field(default_factory=list)
     cert_file: str = ""
@@ -54,6 +54,14 @@ class Settings:
         s.nightly_backup_hour = int(hour) % 24 if hour else None
         s.login_hours = max(1, int(g("login_hours") or 12))
         return s
+
+
+def is_public(host: str) -> bool:
+    """True for an address out on the internet. Names (DNS) are judged once connected, by the address they lead to."""
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
 
 
 # ---------- secrets ----------
@@ -119,11 +127,14 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE NOT NULL,
   password TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS logins(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS logins(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, username TEXT NOT NULL, password TEXT NOT NULL,
+  hidden INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS devices(id INTEGER PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, kind TEXT NOT NULL,
   site TEXT NOT NULL DEFAULT '', login_id INTEGER NOT NULL REFERENCES logins(id), ssh_port INTEGER NOT NULL DEFAULT 22,
   api_port INTEGER NOT NULL DEFAULT 8728, api_tls INTEGER NOT NULL DEFAULT 0, web_port INTEGER NOT NULL DEFAULT 0,
-  notes TEXT NOT NULL DEFAULT '', host_key TEXT NOT NULL DEFAULT '');
+  notes TEXT NOT NULL DEFAULT '', host_key TEXT NOT NULL DEFAULT '',
+  public_host TEXT NOT NULL DEFAULT '', public_ssh_port INTEGER NOT NULL DEFAULT 22, public_api_port INTEGER NOT NULL DEFAULT 8729,
+  public_web_port INTEGER NOT NULL DEFAULT 0, allow_plain INTEGER NOT NULL DEFAULT 0, temp_until REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS pending(device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
   token TEXT NOT NULL, who TEXT NOT NULL, summary TEXT NOT NULL, deadline REAL NOT NULL, old_host TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -144,6 +155,15 @@ class DB:
         self.c.execute("PRAGMA journal_mode=WAL")
         self.c.execute("PRAGMA foreign_keys=ON")
         self.c.executescript(SCHEMA)
+        # Databases made by an older version get the columns added since.
+        for table, cols in {"logins": {"hidden": "INTEGER NOT NULL DEFAULT 0"},
+                            "devices": {"public_host": "TEXT NOT NULL DEFAULT ''", "public_ssh_port": "INTEGER NOT NULL DEFAULT 22",
+                                        "public_api_port": "INTEGER NOT NULL DEFAULT 8729", "public_web_port": "INTEGER NOT NULL DEFAULT 0",
+                                        "allow_plain": "INTEGER NOT NULL DEFAULT 0", "temp_until": "REAL NOT NULL DEFAULT 0"}}.items():
+            have = {r[1] for r in self.c.execute(f"PRAGMA table_info({table})")}
+            for col, kind in cols.items():
+                if col not in have:
+                    self.c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
 
     def all(self, sql, *a) -> list[dict]:
         with self.lock:

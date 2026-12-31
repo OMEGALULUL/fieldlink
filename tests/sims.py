@@ -12,10 +12,10 @@ class RouterWire:
     """A RouterOS API socket in front of the demo router model."""
 
     def __init__(self, model, user="admin", pw="pw", old_login=False):
-        self.model, self.user, self.pw, self.old = model, user, pw, old_login
+        self.model, self.user, self.pw, self.old, self.logins = model, user, pw, old_login, 0
 
-    async def start(self):
-        self.server = await asyncio.start_server(self.serve, "127.0.0.1", 0)
+    async def start(self, tls=None):
+        self.server = await asyncio.start_server(self.serve, "127.0.0.1", 0, ssl=tls)
         self.port = self.server.sockets[0].getsockname()[1]
         return self
 
@@ -28,6 +28,7 @@ class RouterWire:
                 if self.model.down:
                     break
                 if s[0] == "/login":
+                    self.logins += 1
                     if self.old and "response" not in a:
                         write_sentence(w, ["!done", "=ret=" + chal.hex()])
                         continue
@@ -66,7 +67,7 @@ class AirBox:
         (root / "flash.cfg").write_text(cfg)
         (root / "etc/version").write_text("XW.v6.3.11\n")
         self.script("bin/cfgmtd", f"cp {root}/tmp/system.cfg {root}/flash.cfg")
-        self.script("bin/reboot", f"echo x >> {root}/reboots; rm -f {root}/tmp/fl-*; cp {root}/flash.cfg {root}/tmp/system.cfg")
+        self.script("bin/reboot", f"rm -f {root}/tmp/fl-*; cp {root}/flash.cfg {root}/tmp/system.cfg; echo x >> {root}/reboots")
         self.script("usr/etc/rc.d/rc.softrestart", f"echo $1 >> {root}/restarts")
         self.script("bin/mca-status", "printf 'deviceName=Farm 9,deviceId=1,firmwareVersion=XW.v6.3.11,platform=NanoBeam M5,deviceIp=1.2.3.4\\r\\nwlanOpmode=sta\\nsignal=-61\\nnoise=-96\\nccq=991\\nfreq=5805\\nessid=Test\\nwlanTxRate=130.0\\nwlanRxRate=117.0\\ndistance=3400\\nuptime=93700\\nlanSpeed=100Mbps-Full\\n'")
         self.script("bin/wstalist", "echo '[]'")
@@ -83,7 +84,7 @@ class AirBox:
     def cfg(self, where="tmp/system.cfg"):
         return (self.root / where).read_text()
 
-    async def start(self, key=None):
+    async def start(self, key=None, version="dropbear_2012.55"):
         box = self
 
         class Srv(asyncssh.SSHServer):
@@ -97,10 +98,12 @@ class AirBox:
             cmd = cmd.replace("=/tmp/", f"={box.root}/tmp/")
             env = {"PATH": f"{box.root}/bin:{os.environ['PATH']}"}
             p = await asyncio.create_subprocess_exec(*box.shell, "-c", cmd, stdin=-1, stdout=-1, stderr=-1, env=env)
-            await proc.redirect(p.stdin, p.stdout, p.stderr)
-            proc.exit(await p.wait())
+            out, err = await p.communicate((await proc.stdin.read()).encode())
+            proc.stdout.write(out.decode())
+            proc.stderr.write(err.decode())
+            proc.exit(p.returncode)
         self.key = key or asyncssh.generate_private_key("ssh-rsa", key_size=2048)
-        self.server = await asyncssh.listen("127.0.0.1", 0, server_factory=Srv, server_host_keys=[self.key], process_factory=run,
+        self.server = await asyncssh.listen("127.0.0.1", 0, server_factory=Srv, server_host_keys=[self.key], process_factory=run, server_version=version,
                                             kex_algs=["diffie-hellman-group1-sha1"], encryption_algs=["aes128-cbc"], mac_algs=["hmac-sha1"], signature_algs=["ssh-rsa"])
         self.port = self.server.sockets[0].getsockname()[1]
         return self
