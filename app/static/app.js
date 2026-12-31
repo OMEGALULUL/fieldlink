@@ -1,0 +1,509 @@
+"use strict";
+// ---------- small helpers ----------
+const $app = document.getElementById("app"), $toast = document.getElementById("toast");
+let S = {}, devices = [], skew = 0, stopView = () => {}, waitTimer;
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "value") el.value = v;
+    else if (k === "checked") el.checked = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  el.append(...kids.flat(9).filter(k => k != null && k !== false).map(k => k instanceof Node ? k : String(k)));
+  return el;
+}
+const ICONS = {
+  back: "M15 4 7 12l8 8", devices: "M12 9v12M8 21h8M7 13a7 7 0 0 1 0-9M17 13a7 7 0 0 0 0-9M12 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2", log: "M5 4h14v16H5zM8 9h8M8 13h8M8 17h5",
+  more: "M4 7h16M4 12h16M4 17h16", go: "M9 5l7 7-7 7",
+};
+function icon(name, size = 24) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  for (const [k, v] of Object.entries({ viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" })) s.setAttribute(k, v);
+  const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  p.setAttribute("d", ICONS[name]); s.append(p); return s;
+}
+function toast(msg) {
+  $toast.textContent = msg; $toast.classList.add("on");
+  clearTimeout(toast.t); toast.t = setTimeout(() => $toast.classList.remove("on"), 3000 + msg.length * 35);
+}
+async function api(path, body, method) {
+  let r;
+  try {
+    r = await fetch("/api/" + path, { method: method || (body === undefined ? "GET" : "POST"), headers: { "X-FieldLink": "1", ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+  } catch { throw Object.assign(new Error("Can't reach the office server. Check your VPN or signal."), { offline: true }); }
+  const data = await r.json().catch(() => ({ error: "The server sent something unexpected." }));
+  if (r.status === 401 && S.user) { S.user = null; closeSheets(); render(); }
+  if (!r.ok) throw Object.assign(new Error(data.error), { status: r.status });
+  return data;
+}
+const can = role => ["viewer", "tech", "admin"].indexOf(S.user.role) >= ["viewer", "tech", "admin"].indexOf(role);
+const kindName = k => k === "mikrotik" ? "MikroTik" : "Ubiquiti";
+const when = t => new Date(t * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+function ago(t) {
+  const s = Date.now() / 1000 + skew - t;
+  return s < 90 ? "just now" : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+}
+// Runs fn now and then every ms, pausing while the phone is locked.
+function every(ms, fn) {
+  let alive = true, t;
+  const loop = async () => { if (!alive) return; if (!document.hidden) await fn(); if (alive) t = setTimeout(loop, ms); };
+  loop();
+  return () => { alive = false; clearTimeout(t); };
+}
+async function busy(btn, label, fn) {
+  const was = btn.textContent; btn.disabled = true; btn.textContent = label;
+  try { return await fn(); } finally { btn.disabled = false; btn.textContent = was; }
+}
+
+// ---------- form pieces ----------
+let ids = 0;
+function field(label, input, hint) { return h("label", { class: "field" }, h("span", {}, label), input, hint && h("small", {}, hint)); }
+function text(name, value = "", more = {}) { return h("input", { class: "in", name, value, autocapitalize: "none", autocorrect: "off", spellcheck: "false", autocomplete: "off", ...more }); }
+function pick(name, options, value) { return h("select", { class: "in", name }, options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l))); }
+function tick(name, label, checked) { return h("label", { class: "switch" }, h("input", { type: "checkbox", name, checked }), h("span", {}, label)); }
+function choiceInput(name, value) {
+  if (!CHOICES[name]) return text(name, value);
+  const id = "dl" + ++ids;
+  return h("div", {}, text(name, value, { list: id }), h("datalist", { id }, CHOICES[name].map(v => h("option", { value: v }))));
+}
+function sheet(title, body, { submit, label, busyLabel = "Working", danger, extra } = {}) {
+  const err = h("p", { class: "err", role: "alert" });
+  const go = submit && h("button", { class: "btn main" + (danger ? " danger" : "") }, label);
+  if (danger && go) go.classList.remove("main");
+  const d = h("dialog", { "aria-label": title }, h(submit ? "form" : "div", {
+    onsubmit: async e => {
+      e.preventDefault(); err.textContent = "";
+      try { await busy(go, busyLabel, async () => { if (await submit(e.target.elements, d) !== false) d.close(); }); }
+      catch (x) { err.textContent = x.message; err.scrollIntoView({ block: "nearest" }); }
+    },
+  }, h("h2", {}, title), body, err, h("div", { class: "btns" }, h("button", { class: "btn", type: "button", onclick: () => d.close() }, submit ? "Cancel" : "Close"), extra, go)));
+  d.addEventListener("close", () => d.remove());
+  document.body.append(d); d.showModal();
+  return d;
+}
+const closeSheets = () => document.querySelectorAll("dialog").forEach(d => d.close());
+
+// ---------- frame ----------
+function frame({ title, sub, back, tabs, nav, wait }, ...body) {
+  const page = h("main", { class: "page" }, body);
+  $app.replaceChildren(
+    h("header", { class: "top" }, h("div", { class: "row" }, back && h("button", { class: "back", "aria-label": "Back", onclick: () => location.hash = back }, icon("back")),
+      h("h1", {}, title, sub && h("div", { class: "small", style: "font-weight:400;letter-spacing:0;margin-top:3px" }, sub))),
+      tabs && h("nav", { class: "tabs", "aria-label": "Device" }, tabs.map(([l, to, on]) => h("a", { href: to, "aria-current": on ? "page" : null }, l)))),
+    wait || "", page,
+    h("nav", { class: "nav", "aria-label": "Main" }, h("div", {}, [["Devices", "#/", "devices"], can("tech") && ["Log", "#/log", "log"], ["More", "#/more", "more"]].filter(Boolean)
+      .map(([l, to, i]) => h("a", { href: to, "aria-current": nav === l ? "page" : null }, icon(i), l)))));
+  $app.querySelector(".tabs [aria-current]")?.scrollIntoView({ block: "nearest", inline: "center" });
+  return page;
+}
+async function loadDevices() {
+  const r = await api("devices");
+  const before = devices; devices = r.devices; skew = r.now - Date.now() / 1000;
+  for (const d of before) if (d.pending && d.pending.deadline < r.now && !devices.find(x => x.id === d.id)?.pending) toast(`${d.name} went back to its old settings.`);
+}
+const left = p => Math.max(0, Math.ceil(p.deadline - (Date.now() / 1000 + skew)));
+const mmss = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+
+// ---------- first screens ----------
+function door(title, lead, form) {
+  $app.replaceChildren(h("div", { class: "door" }, h("header", {}, h("img", { src: "/static/icon.svg", alt: "" }), h("h1", {}, title), h("p", {}, lead)), form));
+  form.querySelector("input").focus();
+}
+function doorForm(fields, label, submit) {
+  const err = h("p", { class: "err", role: "alert" }), btn = h("button", { class: "btn main", style: "width:100%;margin-top:20px" }, label);
+  return h("form", { onsubmit: async e => {
+    e.preventDefault(); err.textContent = "";
+    try { await busy(btn, "Checking", () => submit(e.target.elements)); await boot(); } catch (x) { err.textContent = x.message; }
+  } }, fields, err, btn);
+}
+const showLogin = () => door("FieldLink", "Your antennas and routers, from wherever you're standing.", doorForm([
+  S.demo && h("p", { class: "soft" }, "Demo: log in as demo with the password demo-password."),
+  field("Username", text("username", "", { autocomplete: "username", required: true })),
+  field("Password", text("password", "", { type: "password", autocomplete: "current-password", required: true }))], "Log in",
+  f => api("login", { username: f.username.value, password: f.password.value })));
+const showSetup = () => door("Set up FieldLink", "Create the first admin account. The setup code is in the FieldLink window on the server.", doorForm([
+  field("Setup code", text("code", "", { required: true })),
+  field("Your username", text("username", "", { autocomplete: "username", required: true })),
+  field("Password", text("password", "", { type: "password", autocomplete: "new-password", required: true }), "At least 10 characters.")], "Create admin account",
+  f => api("setup", { code: f.code.value, username: f.username.value, password: f.password.value })));
+
+// ---------- device list ----------
+let search = "", onlyDown = false;
+function viewDevices() {
+  const list = h("div");
+  const box = h("input", { class: "in", type: "search", placeholder: "Search name, site or IP", "aria-label": "Search devices", value: search, oninput: e => { search = e.target.value; draw(); } });
+  const down = h("input", { type: "checkbox", checked: onlyDown, onchange: e => { onlyDown = e.target.checked; draw(); } }), downLabel = h("span");
+  function draw() {
+    const nDown = devices.filter(d => d.state && !d.state.up).length;
+    downLabel.textContent = `Only show down (${nDown})`;
+    const q = search.trim().toLowerCase(), hit = devices.filter(d => (!onlyDown || d.state && !d.state.up) && `${d.name} ${d.site} ${d.host} ${kindName(d.kind)}`.toLowerCase().includes(q));
+    const groups = {};
+    for (const d of hit) (groups[d.site || "No site"] ||= []).push(d);
+    list.replaceChildren(...!devices.length ? [h("div", { class: "empty" }, h("h2", {}, "No devices yet"), h("p", {}, can("admin") ? "Save an antenna login first, then add devices one by one, from a file, or by scanning a range." : "Ask an admin to add your antennas."),
+      can("admin") && h("div", { class: "btns" }, h("a", { class: "btn main", href: "#/more" }, "Add devices")))]
+      : !hit.length ? [h("div", { class: "empty" }, h("h2", {}, onlyDown && !q ? "Everything is up" : "Nothing matches"), h("p", {}, onlyDown && !q ? "No device is down right now." : "Try part of the name, site or IP address."))]
+      : Object.entries(groups).flatMap(([site, ds]) => [h("div", { class: "group" }, h("h2", {}, site), h("span", { class: "soft small" }, `${ds.filter(d => d.state?.up).length} of ${ds.length} up`)),
+        h("ul", { class: "list" }, ds.map(d => h("li", {}, h("a", { class: "item", href: `#/d/${d.id}` },
+          h("span", { class: "dot " + (!d.state ? "unknown" : d.state.up ? "" : "down"), role: "img", "aria-label": !d.state ? "Not checked yet" : d.state.up ? "Up" : "Down" }),
+          h("span", { class: "grow" }, h("b", {}, d.name), h("span", { class: "soft small num" }, `${d.host}, ${kindName(d.kind)}`)),
+          d.pending ? h("span", { class: "tag num" }, `Undo in ${mmss(left(d.pending))}`) : d.state?.up ? h("span", { class: "soft small num" }, d.state.ms != null && `${d.state.ms} ms`) : d.state && h("span", { class: "bad small" }, d.state.at ? `Down, seen ${ago(d.state.at)}` : "Down")))))]));
+  }
+  frame({ title: "Devices", nav: "Devices" }, box, h("label", { class: "switch", style: "margin:12px 0 4px" }, down, downLabel), list);
+  draw();
+  return every(5000, async () => { try { await loadDevices(); draw(); } catch (e) { if (!devices.length) list.replaceChildren(h("div", { class: "empty" }, h("h2", {}, "No connection"), h("p", {}, e.message))); } });
+}
+
+// ---------- one device ----------
+function waitBar(d) {
+  const p = d.pending; if (!p) return null;
+  const clock = h("span", { class: "clock", role: "timer" }, mmss(left(p)));
+  clearInterval(waitTimer); waitTimer = setInterval(() => clock.textContent = mmss(left(p)), 500);
+  const act = (what, label, done) => async e => {
+    try { await busy(e.currentTarget, label, () => api(`devices/${d.id}/${what}`, {})); toast(done); } catch (x) { toast(x.message); }
+    await loadDevices().catch(() => {}); render();
+  };
+  const lines = [...new Set(p.summary.split("\n"))];
+  return h("section", { class: "wait", "aria-label": "Change waiting" }, h("div", {}, h("div", { class: "line" }, clock,
+    h("p", {}, h("b", {}, "The change is live. Keep it?"), h("br"), `Without an answer, the device goes back to its old settings and restarts.`)),
+    h("ul", {}, lines.slice(-4).map(l => h("li", {}, l)), p.who !== S.user.username && h("li", {}, `Made by ${p.who}`)),
+    can("tech") && h("div", { class: "btns" }, h("button", { class: "btn", onclick: act("undo", "Undoing", "Undone. The device is restarting with its old settings.") }, "Undo now"),
+      h("button", { class: "btn main", onclick: act("keep", "Keeping", "Kept.") }, "Keep changes"))));
+}
+async function viewDevice(id, tab, query) {
+  let d = devices.find(x => x.id === id);
+  if (!d) { await loadDevices(); d = devices.find(x => x.id === id); }
+  if (!d) { location.hash = "/"; return; }
+  const mk = d.kind === "mikrotik", base = `#/d/${id}/`;
+  const tabs = [["Status", "status"], can("tech") || mk ? ["Settings", "settings"] : null, can("tech") && ["Console", "console"], can("tech") && ["Backups", "backups"], can("tech") && ["Log", "log"]].filter(Boolean);
+  const page = frame({ title: d.name, sub: [d.host, d.site].filter(Boolean).join(", "), back: tab === "settings" && query.get("path") ? base + "settings" : "/", nav: "Devices", wait: waitBar(d),
+    tabs: tabs.map(([l, t]) => [l, base + t, t === tab]) });
+  // Keep the waiting bar honest while someone else, or the device itself, acts.
+  const sig = x => x?.pending ? x.pending.deadline + x.pending.summary : "", was = sig(d);
+  const stopWatch = every(4000, async () => { await loadDevices().catch(() => {}); const now = devices.find(x => x.id === id); if (sig(now) !== was && !document.querySelector("dialog")) render(); });
+  const stop = await ({ status: tabStatus, settings: mk ? tabMenus : tabConfig, console: tabConsole, backups: tabBackups, log: tabLog }[tab] || tabStatus)(page, d, query);
+  return () => { stopWatch(); clearInterval(waitTimer); stop?.(); };
+}
+const refresh = async () => { await loadDevices().catch(() => {}); render(); };
+function afterChange(r) {
+  if (!r.answered) toast(r.pending ? "The device stopped answering. That's normal while it applies the change. If it doesn't come back, it undoes itself." : "The device stopped answering. Check it in a moment.");
+  else toast(r.pending ? "The change is live. Check the link, then keep it." : "Saved.");
+}
+const grade = s => s == null ? "soft" : s > -35 ? "fair" : s >= -65 ? "good" : s >= -75 ? "fair" : "bad";
+const verdict = s => s > -35 ? "Too strong, lower the power" : s >= -65 ? "Strong" : s >= -75 ? "Usable" : "Weak";
+function mast(s, n = 6) { const on = s == null ? 0 : Math.max(1, Math.min(n, Math.round((s + 92) / 45 * n))); return h("div", { class: "mast " + grade(s), "aria-hidden": "true" }, Array.from({ length: n }, (_, i) => h("i", { class: i < on ? "on" : "" }))); }
+const facts = pairs => h("dl", { class: "facts" }, pairs.filter(([, v]) => v != null && v !== "").map(([k, v]) => [h("dt", {}, k), h("dd", { class: "num" }, v)]));
+
+function tabStatus(page, d) {
+  const out = h("div", {}, h("p", { class: "soft" }, "Asking the device…"));
+  let got = false;
+  page.append(out, h("div", { class: "btns" }, h("button", { class: "btn main", onclick: () => aim(d) }, "Aim antenna"), can("tech") && h("button", { class: "btn", onclick: e => openPage(e, d) }, "Open its web page")),
+    h("div", { class: "btns" }, can("tech") && h("button", { class: "btn danger", onclick: () => sheet(`Restart ${d.name}?`, h("p", { style: "margin-top:8px" }, "Everyone behind it loses connection for a minute or two."), { danger: true, label: "Restart", busyLabel: "Restarting", submit: async () => { await api(`devices/${d.id}/reboot`, {}); toast("Restarting."); } }) }, "Restart"),
+      can("admin") && h("button", { class: "btn", onclick: () => editDevice(d) }, "Edit device")));
+  return every(5000, async () => {
+    let s;
+    try { s = await api(`devices/${d.id}/status`); got = true; }
+    catch (e) { out.replaceChildren(h("div", { class: "panel" }, h("h2", { class: "bad" }, got ? "Lost contact" : "Can't reach it"), h("p", { style: "margin-top:4px" }, e.message))); return; }
+    const r = s.radios[0];
+    out.replaceChildren(
+      d.notes ? h("div", { class: "panel" }, h("h2", {}, "Site notes"), h("p", { style: "white-space:pre-wrap" }, d.notes)) : "",
+      h("div", { class: "panel" }, s.links.length ? s.links.map(l => h("div", { class: "link" }, mast(l.signal), h("div", { style: "min-width:0" },
+        h("div", { class: "dbm " + grade(l.signal) }, l.signal ?? "?", h("small", {}, "dBm")), h("p", {}, h("b", { style: "font-weight:600" }, l.name), l.signal != null && `, ${verdict(l.signal).toLowerCase()}`),
+        facts([["Quality", l.quality != null ? `${Math.round(l.quality)}%` : null], ["Far side hears", l.remote_signal != null ? `${l.remote_signal} dBm` : null], ["Noise", l.noise != null ? `${l.noise} dBm` : null],
+          ["Send", l.tx], ["Receive", l.rx], ["Distance", l.distance], ["Per chain", l.chains.length > 1 ? l.chains.join(" / ") : null]])))) : h("p", {}, r ? "No wireless link is up right now." : "This device has no wireless links.")),
+      h("div", { class: "panel" }, facts([["Reported name", s.name !== d.name ? s.name : null], ["Model", s.model], ["Version", s.version], ["Up for", s.uptime], ["CPU", s.cpu != null ? `${s.cpu}%` : null], ["Memory used", s.memory != null ? `${s.memory}%` : null],
+        ...s.radios.flatMap(x => [[s.radios.length > 1 ? `${x.name} network` : "Network name", x.ssid], ["Mode", x.mode], ["Frequency", x.frequency && (/^\d+$/.test(x.frequency) ? `${x.frequency} MHz` : x.frequency)], ["Channel width", x.width && (/^\d+$/.test(x.width) ? `${x.width} MHz` : x.width)]])]),
+        s.ports.length ? h("div", { class: "ports" }, s.ports.map(p => h("span", { class: p.up ? "up" : "" }, `${p.name} ${p.off ? "off" : p.up ? "up" : "down"}`))) : ""));
+  });
+}
+async function openPage(e, d) {
+  const w = window.open("", "_blank"); // opened now, or phones block it as a pop-up
+  try {
+    const { port } = await busy(e.currentTarget, "Opening", () => api(`devices/${d.id}/webpage`, {}));
+    const url = `${location.protocol}//${location.hostname}:${port}/`;
+    if (w) w.location = url;
+    const login = h("div");
+    sheet("The device's own page", [h("p", { style: "margin-top:8px" }, "It opened in a new tab. Changes made there don't have auto-undo."), h("p", { style: "margin-top:8px" }, h("a", { href: url, target: "_blank", rel: "noopener" }, "Open it again")), login], {
+      extra: h("button", { class: "btn", type: "button", onclick: async ev => { ev.target.remove(); const c = await api(`devices/${d.id}/reveal`, {}); login.replaceChildren(h("div", { style: "margin-top:12px" }, facts([["Username", c.username], ["Password", c.password]]))); } }, "Show its login"),
+    });
+  } catch (x) { w?.close(); toast(x.message); }
+}
+
+// ---------- aiming screen ----------
+function aim(d) {
+  let best = null, trail = [], sound = null, pickMac = "", lock;
+  const num = h("div", { class: "dbm" }, "…"), who = h("p", { style: "font-weight:600" }), more = h("p", { class: "num" }), bestEl = h("p", { class: "best num" }), tower = h("div"), graph = h("div"), choose = h("div");
+  const beep = h("button", { class: "btn", onclick: () => {
+    if (sound) { sound.ctx.close(); sound = null; beep.textContent = "Sound on"; return; }
+    const ctx = new (window.AudioContext || window.webkitAudioContext)(), osc = ctx.createOscillator(), gain = ctx.createGain();
+    gain.gain.value = 0; osc.connect(gain).connect(ctx.destination); osc.start(); sound = { ctx, osc, gain }; beep.textContent = "Sound off";
+  } }, "Sound on");
+  const close = () => { stop(); sound?.ctx.close(); lock?.release().catch(() => {}); el.remove(); };
+  const el = h("div", { class: "aim", role: "dialog", "aria-label": "Aim antenna" }, h("div", {}, h("h2", {}, `Aim ${d.name}`), choose), h("div", { class: "body" }, tower, h("div", { class: "read" }, num, who, more, bestEl, graph)),
+    h("div", { class: "btns", style: "margin:0" }, beep, h("button", { class: "btn", onclick: () => { best = null; trail = []; bestEl.textContent = ""; } }, "Reset best"), h("button", { class: "btn main", onclick: close }, "Done")));
+  tower.style.display = "flex"; document.body.append(el);
+  navigator.wakeLock?.request("screen").then(l => lock = l).catch(() => {});
+  const stop = every(1000, async () => {
+    let links;
+    try { links = await api(`devices/${d.id}/links`); } catch (e) { num.textContent = "…"; who.textContent = e.message; if (sound) sound.gain.gain.value = 0; return; }
+    if (links.length > 1 && choose.childElementCount === 0) choose.append(h("select", { class: "in", style: "margin-top:8px", "aria-label": "Which link", onchange: e => { pickMac = e.target.value; best = null; trail = []; } }, links.map(l => h("option", { value: l.mac }, l.name))));
+    const l = links.find(x => x.mac === pickMac) || links[0];
+    if (!l || l.signal == null) { num.textContent = "–"; who.textContent = "No link yet. Keep sweeping slowly."; tower.replaceChildren(mast(null, 12)); if (sound) sound.gain.gain.value = 0; return; }
+    const s = l.signal; best = best == null ? s : Math.max(best, s); trail = [...trail, s].slice(-60);
+    num.textContent = s; num.className = "dbm " + grade(s); who.textContent = verdict(s);
+    more.textContent = [l.chains.length > 1 && `Chains ${l.chains.join(" / ")}`, l.quality != null && `Quality ${Math.round(l.quality)}%`].filter(Boolean).join(", ");
+    bestEl.textContent = s >= best ? `Best so far: ${best}` : `Best so far: ${best}, you're ${best - s} off`;
+    tower.replaceChildren(mast(s, 12));
+    if (sound) { sound.osc.frequency.value = 220 + Math.max(0, s + 95) * 18; sound.gain.gain.value = .15; setTimeout(() => sound && (sound.gain.gain.value = 0), 180); }
+    if (trail.length > 1) {
+      const lo = Math.min(...trail) - 2, hi = Math.max(...trail) + 2, pts = trail.map((v, i) => `${i / 59 * 300},${78 - (v - lo) / (hi - lo) * 76}`).join(" ");
+      const g = document.createElementNS("http://www.w3.org/2000/svg", "svg"), line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+      g.setAttribute("viewBox", "0 0 300 80"); g.setAttribute("preserveAspectRatio", "none"); g.setAttribute("class", "trail"); g.setAttribute("aria-hidden", "true");
+      for (const [k, v] of Object.entries({ points: pts, fill: "none", stroke: "currentColor", "stroke-width": 3, "vector-effect": "non-scaling-stroke", "stroke-linejoin": "round" })) line.setAttribute(k, v);
+      g.append(line); graph.replaceChildren(g);
+    }
+  });
+  aim.close = close;
+}
+
+// ---------- the safety choice under every change ----------
+function safety(d) {
+  if (d.pending) return { el: h("p", { class: "soft", style: "margin-top:16px" }, "This joins the change already waiting and restarts its clock."), read: () => ({ protect: true, minutes: S.undo_minutes }) };
+  const mins = pick("minutes", [2, 3, 5, 10, 15].concat(S.undo_minutes).filter((v, i, a) => a.indexOf(v) === i).sort((a, b) => a - b).map(m => [m, `${m} minutes`]), S.undo_minutes);
+  const on = h("input", { type: "checkbox", checked: true, onchange: () => { mins.disabled = !on.checked; note.hidden = on.checked; } });
+  const note = h("p", { class: "bad", hidden: true }, "If this change cuts the link, someone has to go to site.");
+  return { el: h("div", { style: "margin-top:18px" }, h("label", { class: "switch" }, on, h("span", {}, h("b", { style: "font-weight:600" }, "Undo by itself unless I keep it"), h("br"), h("span", { class: "soft small" }, `The device goes back to its old settings and restarts if nobody taps Keep in time.`))), mins, note), read: () => ({ protect: on.checked, minutes: +mins.value }) };
+}
+
+// ---------- MikroTik menus ----------
+const LIVE = /^(\.id|\.nextid|dynamic|invalid|running|active|slave|inactive|static|connect|default|builtin|expired|blocked|responder|bytes|packets|actual-.*|last-.*|link-downs|(rx|tx|fp)-(byte|packet|drop|error|bits|queue|rate).*|rx-.*bytes|creation-time|next-run|run-count|interface-type|network|vrf-interface|immediate-gw|gateway-status|cache-used|status|rate|total-.*|queued-.*|dropped|expires-after|active-.*|hw-offload|nextid|default-name|ecmp|bgp|ospf|connected|synced-.*|freq-drift|system-offset)$/;
+const findMenu = p => MENUS.flatMap(g => g[1]).find(m => m.p === p) || { p, l: p, show: [] };
+const isYesNo = v => v === "true" || v === "false" || v === "yes" || v === "no";
+function rowTitle(m, r) {
+  if (m.rules) return `${r.chain || ""}: ${r.action || ""}`;
+  return r.name || r.address || r["dst-address"] || r.interface || r["mac-address"] || r.identity || r.comment || r[".id"] || "Item";
+}
+function rowSub(m, r) {
+  if (m.rules) return [r.comment, r.protocol, r["dst-port"] && `port ${r["dst-port"]}`, r["src-address"] && `from ${r["src-address"]}`, r["dst-address"] && `to ${r["dst-address"]}`, r["in-interface"] && `in ${r["in-interface"]}`, r["out-interface"] && `out ${r["out-interface"]}`, r["connection-state"], r["to-addresses"] && `to ${r["to-addresses"]} ${r["to-ports"] || ""}`].filter(Boolean).join(", ");
+  const keys = m.show?.length ? m.show : Object.keys(r).filter(k => !LIVE.test(k)).slice(1, 4);
+  return keys.map(k => r[k]).filter(v => v && v !== rowTitle(m, r)).join(", ");
+}
+async function tabMenus(page, d, query) {
+  const path = query.get("path"), to = p => `#/d/${d.id}/settings?path=${encodeURIComponent(p)}`;
+  if (!path) {
+    page.append(...MENUS.flatMap(([g, ms]) => [h("div", { class: "group" }, h("h2", {}, g)), h("ul", { class: "list" }, ms.map(m => h("li", {}, h("a", { class: "item", href: to(m.p) }, h("span", { class: "grow" }, h("b", {}, m.l)), icon("go", 20)))))]),
+      h("form", { onsubmit: e => { e.preventDefault(); const v = "/" + e.target.elements.p.value.trim().replace(/^\/|\/$/g, "").replace(/[\s/]+/g, "/"); location.hash = to(v).slice(1); } }, field("Any other menu", h("div", { class: "cmdline" }, text("p", "", { placeholder: "/routing/ospf/instance", required: true, class: "in code" }), h("button", { class: "btn" }, "Open")), "Type its RouterOS path.")));
+    return;
+  }
+  const m = findMenu(path), box = h("div", {}, h("p", { class: "soft" }, "Loading…"));
+  page.append(h("div", { class: "group" }, h("h2", {}, m.l), h("span", { class: "soft small" }, m.p)), box);
+  let rows;
+  const load = async () => {
+    try { rows = await api(`devices/${d.id}/menu?path=${encodeURIComponent(path)}`); } catch (e) { box.replaceChildren(h("div", { class: "empty" }, h("h2", {}, "Couldn't open this menu"), h("p", {}, e.message))); return; }
+    draw("");
+  };
+  const edit = can("tech") && !m.look;
+  function draw(q) {
+    if (m.log) { box.replaceChildren(h("pre", { class: "term small" }, rows.slice(-150).reverse().map(r => `${r.time}  ${r.topics}\n${r.message}\n\n`))); return; }
+    const single = m.single || rows.length === 1 && !rows[0][".id"];
+    const hits = rows.filter(r => Object.values(r).join(" ").toLowerCase().includes(q));
+    const list = hits.length ? h("ul", { class: "list" }, hits.map(r => h("li", {}, h("button", { class: "item" + (r.disabled === "true" ? " is-off" : ""), onclick: () => editRow(d, m, r, single, edit) },
+      h("span", { class: "grow" }, h("b", {}, single ? m.l : rowTitle(m, r)), h("span", { class: "soft small num" }, single ? Object.entries(r).filter(([k]) => !LIVE.test(k)).slice(0, 3).map(([k, v]) => `${k} ${v || "empty"}`).join(", ") : rowSub(m, r))),
+      r.disabled === "true" ? h("span", { class: "soft small" }, "Off") : r.dynamic === "true" ? h("span", { class: "soft small" }, "Automatic") : null, icon("go", 20))))) : h("div", { class: "empty" }, h("h2", {}, rows.length ? "Nothing matches" : "Nothing here yet"));
+    const old = box.querySelector(".results");
+    if (old) return old.replaceChildren(list);
+    box.replaceChildren(rows.length > 10 ? h("input", { class: "in", type: "search", placeholder: "Search", "aria-label": "Search this menu", style: "margin-bottom:12px", oninput: e => draw(e.target.value.toLowerCase()) }) : "", h("div", { class: "results" }, list),
+      edit && !single && m.p !== "/ip/service" ? h("div", { class: "btns" }, h("button", { class: "btn main", onclick: () => addRow(d, m, rows) }, "Add")) : "");
+  }
+  await load();
+}
+const sendMenu = async (d, m, body) => { const r = await api(`devices/${d.id}/menu`, { path: m.p, ...body }); afterChange(r); await refresh(); };
+function editRow(d, m, r, single, edit) {
+  const auto = r.dynamic === "true", live = Object.entries(r).filter(([k]) => LIVE.test(k) && k !== ".id"), keys = Object.keys(r).filter(k => !LIVE.test(k) && k !== "disabled");
+  const order = m.first || m.add || [];
+  for (const k of order) if (!keys.includes(k) && (m.add || []).includes(k)) keys.push(k);
+  keys.sort((a, b) => (order.indexOf(a) + 1 || 99) - (order.indexOf(b) + 1 || 99));
+  if (!edit || auto) return sheet(single ? m.l : rowTitle(m, r), [auto && h("p", { class: "soft" }, "The router made this by itself, so it can't be edited."), h("div", { style: "margin-top:12px" }, facts(Object.entries(r).filter(([k]) => k !== ".id")))]);
+  const mark = e => e.target.classList.toggle("changed", e.target.value !== (r[e.target.name] ?? ""));
+  const inputs = keys.map(k => [k, isYesNo(r[k] ?? "") ? field(k, pick(k, [["yes", "Yes"], ["no", "No"]], r[k] === "true" || r[k] === "yes" ? "yes" : "no")) : field(k, choiceInput(k, r[k] ?? ""))]);
+  const main = m.first ? inputs.filter(([k]) => m.first.includes(k)) : inputs.slice(0, 8), rest = inputs.filter(x => !main.includes(x)), safe = safety(d), other = extraPairs();
+  const changed = f => {
+    const out = {};
+    for (const k of keys) { const v = f.namedItem(k).value, was = r[k] ?? ""; if (isYesNo(was) ? v !== (was === "true" || was === "yes" ? "yes" : "no") : v !== was) out[k] = v; }
+    return Object.assign(out, other.read());
+  };
+  const quick = (action, label, danger) => h("button", { class: "btn" + (danger ? " danger" : ""), type: "button", onclick: () => { s.close(); const sf = safety(d);
+    sheet(`${label} ${rowTitle(m, r)}?`, [h("p", { class: "soft", style: "margin-top:6px" }, rowSub(m, r)), sf.el], { danger, label, busyLabel: "Sending", submit: () => sendMenu(d, m, { action, item: r[".id"], ...sf.read() }) }); } }, label);
+  const s = sheet(single ? m.l : rowTitle(m, r), h("div", { oninput: mark }, main.map(x => x[1]), rest.length || !single ? h("details", { style: "margin-top:18px" }, h("summary", { style: "font-weight:600;min-height:32px;cursor:pointer" }, "More settings"), rest.map(x => x[1]), other.el) : "",
+    live.length ? h("details", { style: "margin-top:12px" }, h("summary", { style: "font-weight:600;min-height:32px;cursor:pointer" }, "Live values"), facts(live)) : "",
+    single ? "" : h("div", { class: "btns" }, r.disabled === "true" ? quick("enable", "Turn on") : "disabled" in r ? quick("disable", "Turn off") : "", quick("remove", "Remove", true)), safe.el), {
+    label: "Save", busyLabel: "Saving", submit: async f => {
+      const values = changed(f); if (!Object.keys(values).length) throw new Error("Nothing has changed yet.");
+      await sendMenu(d, m, { action: "set", item: single ? "" : r[".id"], values, ...safe.read() });
+    } });
+}
+function extraPairs() {
+  const box = h("div"), add = () => box.append(h("div", { class: "cmdline", style: "margin-top:10px" }, text("", "", { placeholder: "setting", "aria-label": "Setting name", class: "in k" }), text("", "", { placeholder: "value", "aria-label": "Value", class: "in v" })));
+  return { el: h("div", {}, box, h("button", { class: "btn", type: "button", style: "margin-top:12px", onclick: add }, "Add another setting")), read: () => Object.fromEntries([...box.children].map(c => [c.querySelector(".k").value.trim(), c.querySelector(".v").value]).filter(([k]) => k)) };
+}
+function addRow(d, m, rows) {
+  const keys = m.add || Object.keys(rows[0] || {}).filter(k => !LIVE.test(k) && k !== "disabled").slice(0, 6), other = extraPairs(), safe = safety(d);
+  sheet(`Add to ${m.l.toLowerCase()}`, [keys.map(k => field(k, isYesNo(rows[0]?.[k] ?? "") ? pick(k, [["", "Leave as default"], ["yes", "Yes"], ["no", "No"]], "") : choiceInput(k, ""))), m.rules && rows.length ? tick("top", "Put it at the top of the list", false) : "", other.el, safe.el], {
+    label: "Add", busyLabel: "Adding", submit: async f => {
+      const values = Object.assign(Object.fromEntries(keys.map(k => [k, f.namedItem(k).value.trim()]).filter(([, v]) => v)), other.read());
+      if (!Object.keys(values).length) throw new Error("Fill in at least one setting.");
+      if (f.top?.checked) values["place-before"] = rows.find(r => r.dynamic !== "true")?.[".id"] || rows[0][".id"];
+      await sendMenu(d, m, { action: "add", values, ...safe.read() });
+    } });
+}
+
+// ---------- Ubiquiti settings ----------
+async function tabConfig(page, d) {
+  const box = h("div", {}, h("p", { class: "soft" }, "Reading the antenna's settings…")); page.append(box);
+  let c; try { c = await api(`devices/${d.id}/config`); } catch (e) { box.replaceChildren(h("div", { class: "empty" }, h("h2", {}, "Couldn't read its settings"), h("p", {}, e.message), h("div", { class: "btns" }, h("button", { class: "btn main", onclick: render }, "Try again")))); return; }
+  const send = async body => { const r = await api(`devices/${d.id}/config`, { base: c.digest, ...body }); afterChange(r); await refresh(); };
+  const inputs = c.fields.map(f => ({ f, el: text(f.keys[0], f.value, { inputmode: f.type === "number" || f.type === "ip" ? "decimal" : null, oninput: e => e.target.classList.toggle("changed", e.target.value !== f.value) }) }));
+  const groups = [...new Set(c.fields.map(f => f.group))];
+  box.replaceChildren(h("form", { onsubmit: e => {
+    e.preventDefault(); const diff = inputs.filter(({ f, el }) => el.value.trim() !== f.value); if (!diff.length) return toast("Nothing has changed yet.");
+    const safe = safety(d), values = {}; for (const { f, el } of diff) for (const k of f.keys) values[k] = el.value.trim();
+    sheet("Send these changes?", [h("div", { style: "margin-top:12px" }, facts(diff.map(({ f, el }) => [f.label, `${f.value || "empty"} to ${el.value.trim() || "empty"}`]))), h("p", { class: "soft", style: "margin-top:12px" }, "The link drops for a few seconds while the antenna applies them."), safe.el], { label: "Send", busyLabel: "Sending", submit: () => send({ values, ...safe.read() }) });
+  } }, groups.map(g => h("div", { class: "panel" }, h("h2", {}, g), inputs.filter(x => x.f.group === g).map(({ f, el }) => field(f.unit ? `${f.label} (${f.unit})` : f.label, el, f.hint)))), h("button", { class: "btn main", style: "width:100%" }, "Review changes")),
+  h("p", { class: "soft", style: "margin:22px 0 0" }, "Channel width, wireless mode, firmware and airView are safest on the antenna's own web page, under Status. Everything else is in the full config."),
+  h("div", { class: "btns" }, h("button", { class: "btn", onclick: () => fullConfig(d, c.text, send) }, "Edit full config")));
+}
+function fullConfig(d, body, send, title = "Full config") {
+  const area = h("textarea", { class: "in code", name: "cfg", spellcheck: "false", autocapitalize: "none", wrap: "off", style: "height:46dvh;margin-top:12px", value: body }), safe = safety(d);
+  sheet(title, [h("p", { class: "soft" }, "One setting per line. The antenna doesn't check these, so change only lines you know."), area, safe.el], { label: "Send", busyLabel: "Sending", submit: () => send({ text: area.value, ...safe.read() }) });
+}
+
+// ---------- console ----------
+const QUICK = { mikrotik: ["/interface print", "/ip address print", "/ip route print", "/interface wireless registration-table print", "/log print", "/ping 8.8.8.8 count=4", "/export"], airos: ["ping -c 4 8.8.8.8", "uptime", "ifconfig", "route -n", "wstalist", "mca-status", "cat /tmp/system.cfg", "dmesg | tail -30"] };
+const consoles = {};
+function tabConsole(page, d) {
+  const hist = consoles[d.id] ||= [], term = h("pre", { class: "term code", tabindex: "0", "aria-label": "Output" });
+  const draw = () => { term.replaceChildren(...hist.length ? hist.flatMap(x => [h("span", { class: "cmd" }, `> ${x.c}\n`), `${x.o}\n\n`]) : ["Output shows here."]); term.scrollTop = term.scrollHeight; };
+  const input = text("c", "", { class: "in code", placeholder: d.kind === "mikrotik" ? "/ip address print" : "ping -c 4 8.8.8.8", "aria-label": "Command", enterkeyhint: "send" }), run = h("button", { class: "btn main" }, "Run"), prot = tick("p", "Undo by itself if a command changes settings", true);
+  page.append(term, h("div", { class: "quick" }, QUICK[d.kind].map(q => h("button", { onclick: () => { input.value = q; input.focus(); } }, q))), h("form", { class: "cmdline", onsubmit: async e => {
+    e.preventDefault(); const c = input.value.trim(); if (!c) return;
+    const row = { c, o: "Running…" }; hist.push(row); if (hist.length > 40) hist.shift(); draw(); input.value = "";
+    try { const r = await busy(run, "…", () => api(`devices/${d.id}/console`, { command: c, protect: prot.firstChild.checked })); row.o = r.answered ? (r.output || "").trimEnd() || "Done, no output." : "The device stopped answering before it finished."; draw(); if (r.pending && (!d.pending || r.pending.deadline !== d.pending.deadline)) await refresh(); }
+    catch (x) { row.o = x.message; draw(); }
+  } }, input, run), prot, h("p", { class: "soft small" }, "Runs one command at a time. Everything you run goes in the log with your name."));
+  draw();
+}
+
+// ---------- backups and log ----------
+async function tabBackups(page, d) {
+  const box = h("div"); page.append(h("div", { class: "btns", style: "margin:0 0 16px" }, h("button", { class: "btn main", onclick: async e => { try { const r = await busy(e.currentTarget, "Backing up", () => api(`devices/${d.id}/backup`, {})); toast(r.new ? "Backed up." : "Nothing has changed since the last backup."); draw(); } catch (x) { toast(x.message); } } }, "Back up now")), box);
+  async function draw() {
+    let list; try { list = await api(`devices/${d.id}/backups`); } catch (e) { return toast(e.message); }
+    box.replaceChildren(list.length ? h("ul", { class: "list" }, list.map(b => h("li", {}, h("button", { class: "item", onclick: () => open(b) }, h("span", { class: "grow" }, h("b", { class: "num" }, when(b.at)), h("span", { class: "soft small" }, b.reason)), icon("go", 20))))) : h("div", { class: "empty" }, h("h2", {}, "No backups yet"), h("p", {}, "FieldLink also takes one every night if the device's settings changed.")));
+  }
+  async function open(b) {
+    let x; try { x = await api(`backups/${b.id}`); } catch (e) { return toast(e.message); }
+    const save = () => { const a = h("a", { href: URL.createObjectURL(new Blob([x.text])), download: `${x.name.replace(/[^\w-]+/g, "_")}-${new Date(b.at * 1000).toISOString().slice(0, 10)}.${x.kind === "airos" ? "cfg" : "rsc"}` }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); };
+    const s = sheet(when(b.at), [h("p", { class: "soft" }, "Contains passwords. Look after the file if you download it."), h("pre", { class: "term code small", style: "margin-top:12px" }, x.text)], { extra: [h("button", { class: "btn", type: "button", onclick: save }, "Download"),
+      x.kind === "airos" && h("button", { class: "btn main", type: "button", onclick: async () => { s.close(); try { const c = await api(`devices/${d.id}/config`); fullConfig(d, x.text, async body => { const r = await api(`devices/${d.id}/config`, { base: c.digest, ...body }); afterChange(r); await refresh(); }, "Restore this backup"); } catch (e) { toast(e.message); } } }, "Restore")] });
+  }
+  await draw();
+}
+function describe(r) {
+  try {
+    const j = JSON.parse(r.detail);
+    if (j.set) return Object.entries(j.set).map(([k, v]) => k in (j.was || {}) ? `${k}: ${j.was[k] || "empty"} to ${v || "empty"}` : `${k}: ${v}`).join("\n") || (j.was ? Object.entries(j.was).slice(0, 8).map(([k, v]) => `${k}: ${v}`).join("\n") : "");
+    return Object.entries(j).filter(([, v]) => v).map(([k, v]) => `${k.replace(/_/g, " ")}: ${v}`).join("\n");
+  } catch { return r.detail === r.action.replace(/^Ran: /, "") ? "" : r.detail; }
+}
+async function logList(box, dev) {
+  let last;
+  const ul = h("ul", { class: "list" }), more = h("button", { class: "btn", style: "width:100%;margin-top:14px", onclick: () => load() }, "Show older");
+  async function load() {
+    let rows; try { rows = await api(`log?${dev ? `device=${dev}&` : ""}${last ? `before=${last}` : ""}`); } catch (e) { return toast(e.message); }
+    ul.append(...rows.map(r => h("li", { style: "padding:12px 14px" }, h("div", { style: "display:flex;gap:12px;justify-content:space-between" }, h("b", { style: "font-weight:600;overflow-wrap:anywhere" }, r.action), h("span", { class: "soft small num", style: "white-space:nowrap" }, when(r.at))),
+      h("p", { class: "soft small" }, [r.who, !dev && r.device].filter(Boolean).join(" on ")), describe(r) && h("pre", { class: "small", style: "margin-top:6px;font-family:inherit" }, describe(r)))));
+    if (!last && !rows.length) box.replaceChildren(h("div", { class: "empty" }, h("h2", {}, "Nothing logged yet")));
+    last = rows.at(-1)?.id; more.hidden = rows.length < 60;
+  }
+  box.append(ul, more); await load();
+}
+const tabLog = (page, d) => logList(page, d.id);
+
+// ---------- more: admin and account ----------
+function viewMore() {
+  const row = (l, sub, fn) => h("li", {}, h(typeof fn === "string" ? "a" : "button", { class: "item", ...(typeof fn === "string" ? { href: fn } : { onclick: fn }) }, h("span", { class: "grow" }, h("b", {}, l), sub && h("span", { class: "soft small" }, sub)), icon("go", 20)));
+  frame({ title: "More", nav: "More" },
+    can("admin") && [h("div", { class: "group" }, h("h2", {}, "Devices")), h("ul", { class: "list" }, row("Saved device logins", "The usernames and passwords your antennas use", "#/more/logins"), row("Add a device", "", () => editDevice()), row("Scan a range", "Find MikroTik and Ubiquiti devices by IP", scanSheet), row("Import a list", "Paste from Excel or a CSV file", importSheet)),
+      h("div", { class: "group" }, h("h2", {}, "People")), h("ul", { class: "list" }, row("Users", "Who can log in and what they may do", "#/more/users"))],
+    h("div", { class: "group" }, h("h2", {}, S.user.username)), h("ul", { class: "list" },
+      row("Change my password", "", () => sheet("Change my password", [field("Current password", text("old", "", { type: "password", autocomplete: "current-password", required: true })), field("New password", text("new", "", { type: "password", autocomplete: "new-password", required: true }), "At least 10 characters.")], { label: "Change", submit: async f => { await api("password", { old: f.old.value, new: f.new.value }); toast("Password changed."); } })),
+      S.certificate && row("Remove the browser warning", "Install this server's certificate on your phone", () => sheet("Remove the browser warning", [h("p", { style: "margin-top:8px" }, "Download the certificate, then trust it once on this phone."), h("p", { style: "margin-top:10px" }, h("b", {}, "iPhone: "), "Settings, General, VPN & Device Management, install it. Then General, About, Certificate Trust Settings, and switch it on."), h("p", { style: "margin-top:10px" }, h("b", {}, "Android: "), "Settings, Security, Encryption and credentials, Install a certificate, CA certificate."), h("p", { class: "soft", style: "margin-top:10px" }, "Menu names differ a little between phones.")], { extra: h("a", { class: "btn main", href: "/ca.crt", download: "fieldlink-ca.crt" }, "Download certificate") })),
+      row("Log out", "", async () => { await api("logout", {}).catch(() => {}); S.user = null; boot(); })),
+    h("p", { class: "soft small", style: "margin-top:20px" }, `FieldLink ${S.version}${S.demo ? ", demo" : ""}`));
+}
+async function editDevice(d, preset = {}) {
+  const logins = await api("logins").catch(e => (toast(e.message), null)); if (!logins) return;
+  if (!logins.length) { toast("Save a device login first."); location.hash = "/more/logins"; return; }
+  const v = d || preset, sites = [...new Set(devices.map(x => x.site).filter(Boolean))], tls = tick("api_tls", "Encrypt the MikroTik API (api-ssl, port 8729)", !!v.api_tls);
+  const kind = pick("kind", [["mikrotik", "MikroTik"], ["airos", "Ubiquiti airMAX (airOS)"]], v.kind || "mikrotik");
+  const s = sheet(d ? "Edit device" : "Add a device", [field("Name", text("name", v.name || "")), field("IP address", text("host", v.host || "", { required: true, inputmode: "decimal" })), field("Type", kind), field("Site", text("site", v.site || "", { list: "sites" })), h("datalist", { id: "sites" }, sites.map(x => h("option", { value: x }))),
+    field("Login", pick("login_id", logins.map(l => [l.id, l.name]), v.login_id)), field("Site notes", h("textarea", { class: "in", name: "notes", value: v.notes || "", style: "min-height:80px" }), "Gate codes, contacts, climbing notes. Everyone who can log in sees them."),
+    h("details", { style: "margin-top:16px" }, h("summary", { style: "font-weight:600;cursor:pointer" }, "Ports and security"), field("SSH port", text("ssh_port", v.ssh_port || 22, { inputmode: "numeric" })), field("MikroTik API port", text("api_port", v.api_port || 8728, { inputmode: "numeric" })), tls, field("Web page port", text("web_port", v.web_port || "", { inputmode: "numeric", placeholder: "Automatic" })),
+      d && tick("new_key", "Accept a new identity key (after a reset or swap)", false))], {
+    label: "Save", busyLabel: "Saving", extra: d && h("button", { class: "btn danger", type: "button", onclick: () => { s.close(); sheet(`Remove ${d.name}?`, h("p", { style: "margin-top:8px" }, "It leaves the list and its backups are deleted. The device itself isn't touched."), { danger: true, label: "Remove", submit: async () => { await api(`devices/${d.id}`, undefined, "DELETE"); await loadDevices(); location.hash = "/"; } }); } }, "Remove"),
+    submit: async f => { const r = await api("devices", { id: d?.id, name: f.name.value, host: f.host.value, kind: f.kind.value, site: f.site.value, login_id: +f.login_id.value, notes: f.notes.value, ssh_port: f.ssh_port.value, api_port: f.api_port.value, api_tls: f.api_tls.checked, web_port: f.web_port.value, new_key: f.new_key?.checked }); toast("Saved."); await loadDevices(); if (preset.done) preset.done(); else if (location.hash === `#/d/${r.id}`) render(); else location.hash = `/d/${r.id}`; } });
+  tls.firstChild.addEventListener("change", e => { const p = s.querySelector("[name=api_port]"); if (["8728", "8729"].includes(p.value)) p.value = e.target.checked ? 8729 : 8728; });
+}
+function scanSheet() {
+  const out = h("div");
+  sheet("Scan a range", [field("IP range", text("range", "", { placeholder: "10.20.0.0/24", required: true }), "Up to 1024 addresses at a time."), out], { label: "Scan", busyLabel: "Scanning", submit: async f => {
+    const found = await api("scan", { range: f.range.value });
+    out.replaceChildren(h("p", { style: "margin:16px 0 8px;font-weight:600" }, found.length ? `Found ${found.length}` : "Nothing found. Check the range, and that the server can reach it."), found.length ? h("ul", { class: "list" }, found.map(x => { const li = h("li", {}, h("button", { class: "item", type: "button", disabled: x.known, onclick: () => editDevice(null, { host: x.host, kind: x.kind, done: () => { li.querySelector("button").disabled = true; li.querySelector(".soft").textContent = "Added"; } }) }, h("span", { class: "grow" }, h("b", { class: "num" }, x.host), h("span", { class: "soft small" }, x.known ? "Already in the list" : kindName(x.kind) + (x.kind === "mikrotik" && !x.api ? ", but its API is off" : ""))))); return li; })) : "");
+    return false;
+  } });
+}
+function importSheet() {
+  const out = h("div"), area = h("textarea", { class: "in code", name: "csv", required: true, placeholder: "name,ip,type,login,site\nRidge sector,10.20.1.21,ubiquiti,Standard antennas,Ridge tower" });
+  sheet("Import a list", [field("Devices, one per line", area, "First line: name, ip, type, login, site, notes. Type is mikrotik or ubiquiti. Login is the name of a saved device login."), h("input", { type: "file", accept: ".csv,text/csv", "aria-label": "Choose a CSV file", style: "margin-top:12px", onchange: async e => area.value = await e.target.files[0]?.text() ?? "" }), out], { label: "Import", busyLabel: "Importing", submit: async () => {
+    const r = await api("import", { csv: area.value.includes("\t") ? area.value.replace(/\t/g, ",") : area.value }); await loadDevices();
+    out.replaceChildren(h("p", { style: "margin-top:14px;font-weight:600" }, `Added ${r.added}.`), r.problems.length ? h("ul", { class: "bad" }, r.problems.map(p => h("li", {}, p))) : ""); return false;
+  } });
+}
+async function viewLogins() {
+  const page = frame({ title: "Saved device logins", back: "/more", nav: "More" }), list = await api("logins");
+  const edit = l => { const s = sheet(l ? "Edit login" : "Add a login", [field("Name", text("name", l?.name || "", { required: true, placeholder: "Standard antennas", autocapitalize: "sentences" })), field("Username", text("username", l?.username || "", { required: true })), field("Password", text("password", "", { type: "password", autocomplete: "new-password" }), l ? "Leave empty to keep the current one." : "")], { label: "Save", submit: async f => { await api("logins", { id: l?.id, name: f.name.value, username: f.username.value, password: f.password.value }); toast("Saved."); render(); },
+    extra: l && !l.used && h("button", { class: "btn danger", type: "button", onclick: async () => { try { await api(`logins/${l.id}`, undefined, "DELETE"); s.close(); render(); } catch (e) { toast(e.message); } } }, "Delete") }); };
+  page.append(h("p", { class: "soft", style: "margin-bottom:14px" }, "One login can serve many devices. Passwords are stored encrypted on the server."), list.length ? h("ul", { class: "list" }, list.map(l => h("li", {}, h("button", { class: "item", onclick: () => edit(l) }, h("span", { class: "grow" }, h("b", {}, l.name), h("span", { class: "soft small" }, `${l.username}, used by ${l.used} device${l.used === 1 ? "" : "s"}`)), icon("go", 20))))) : h("div", { class: "empty" }, h("h2", {}, "No logins saved"), h("p", {}, "Add the username and password your antennas use.")), h("div", { class: "btns" }, h("button", { class: "btn main", onclick: () => edit() }, "Add a login")));
+}
+const ROLE = { viewer: "Viewer: sees status only", tech: "Tech: can change devices", admin: "Admin: everything, including users" };
+async function viewUsers() {
+  const page = frame({ title: "Users", back: "/more", nav: "More" }), list = await api("users");
+  const edit = u => sheet(u ? "Edit user" : "Add a user", [field("Username", text("username", u?.username || "", { required: true })), field("Role", pick("role", Object.entries(ROLE), u?.role || "tech")), field("Password", text("password", "", { type: "password", autocomplete: "new-password", required: !u }), u ? "Leave empty to keep the current one." : "At least 10 characters."), tick("active", "Can log in", u ? !!u.active : true)], { label: "Save", submit: async f => { await api("users", { id: u?.id, username: f.username.value.trim(), role: f.role.value, password: f.password.value, active: f.active.checked }); toast("Saved."); render(); } });
+  page.append(h("ul", { class: "list" }, list.map(u => h("li", {}, h("button", { class: "item" + (u.active ? "" : " is-off"), onclick: () => edit(u) }, h("span", { class: "grow" }, h("b", {}, u.username), h("span", { class: "soft small" }, ROLE[u.role] + (u.active ? "" : ", switched off"))), icon("go", 20))))), h("div", { class: "btns" }, h("button", { class: "btn main", onclick: () => edit() }, "Add a user")));
+}
+
+// ---------- routing ----------
+let turn = 0;
+async function render() {
+  const mine = ++turn; stopView?.(); stopView = null; clearInterval(waitTimer); aim.close?.(); aim.close = null;
+  if (S.setup) return showSetup();
+  if (!S.user) return showLogin();
+  const [path, qs] = location.hash.replace(/^#/, "").split("?"), p = path.split("/").filter(Boolean), query = new URLSearchParams(qs);
+  let stop;
+  try {
+    if (p[0] === "d") stop = await viewDevice(+p[1], p[2] || "status", query);
+    else if (p[0] === "log") stop = await logList(frame({ title: "Log", nav: "Log" }));
+    else if (p[0] === "more") stop = await ({ logins: viewLogins, users: viewUsers }[p[1]] || viewMore)();
+    else stop = viewDevices();
+  } catch (e) { toast(e.message); }
+  if (mine !== turn) stop?.(); else stopView = stop;
+}
+window.addEventListener("hashchange", () => { closeSheets(); scrollTo(0, 0); render(); });
+async function boot() {
+  try { S = await api("state"); } catch (e) { $app.replaceChildren(h("div", { class: "page" }, h("div", { class: "empty" }, h("h2", {}, "No connection"), h("p", {}, e.message), h("div", { class: "btns" }, h("button", { class: "btn main", onclick: boot }, "Try again"))))); return; }
+  render();
+}
+navigator.serviceWorker?.register("/sw.js").catch(() => {});
+boot();

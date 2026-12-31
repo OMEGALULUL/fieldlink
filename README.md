@@ -1,0 +1,108 @@
+# FieldLink
+
+Techs open FieldLink on their phones. It runs on a server in your office, and that server does the talking to your MikroTik and Ubiquiti (airMAX) devices. The phones never touch the antennas directly.
+
+    phone  --VPN-->  office router  -->  FieldLink server  -->  antennas and routers
+
+**Tested so far only against simulated devices.** Try it on a spare antenna on the bench before you use it on a tower. The checklist is in step 6.
+
+## 1. Try the demo
+
+Needs Python 3.11 or newer.
+
+- Windows: double-click `try-demo-windows.bat`
+- Linux: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python run.py --demo`
+
+Open the address it prints and log in as `demo` / `demo-password`. The antennas are pretend. The browser warns about the certificate; continue past it.
+
+## 2. Install it on the office server
+
+The server must stay on, have a fixed IP address, and be able to reach the antennas' management addresses.
+
+**Windows**
+1. Install Python from python.org and choose *Install for all users*.
+2. Put this folder at `C:\FieldLink`.
+3. Run `start-windows.bat`. Open the address it shows and create the admin account with the setup code from that window.
+4. Right-click `autostart-windows.ps1`, *Run with PowerShell*. It now starts with Windows, and the firewall is opened on private networks.
+
+**Linux** (Debian 12, Ubuntu 24.04 or later)
+1. `sudo bash install-linux.sh`
+2. Create the admin account with the setup code it prints.
+
+## 3. Let the phones in, through a VPN
+
+Don't forward FieldLink's ports from the internet. Whoever gets in can change your whole network.
+
+If the office router is a MikroTik on RouterOS 7 with a public IP address, WireGuard is built in. Replace the capital letters:
+
+    /interface wireguard add name=techs listen-port=13231
+    /ip address add address=10.10.0.1/24 interface=techs
+    /interface wireguard peers add interface=techs public-key="PHONE-PUBLIC-KEY" allowed-address=10.10.0.2/32 comment="Sam phone"
+    /ip firewall filter add chain=forward action=drop in-interface=techs place-before=0
+    /ip firewall filter add chain=forward action=accept in-interface=techs dst-address=SERVER-IP protocol=tcp dst-port=8443,8801-8810 place-before=0
+    /ip firewall filter add chain=input action=accept protocol=udp dst-port=13231 place-before=0
+
+In the WireGuard app on each phone: address `10.10.0.2/32` (a different one per phone), endpoint `OFFICE-PUBLIC-IP:13231`, allowed IPs `SERVER-IP/32`, and the router's public key from `/interface wireguard print`. If a phone is lost, remove its peer and switch off its user.
+
+These rules let phones reach FieldLink and nothing else. If you already have a VPN, allow TCP 8443 and 8801-8810 to the server. No public IP? A VPN that doesn't need one, such as Tailscale or ZeroTier, works too.
+
+On the phone, open `https://SERVER-IP:8443` and use *Add to Home Screen*. *More > Remove the browser warning* installs the certificate.
+
+## 4. Prepare the devices
+
+**MikroTik.** FieldLink uses the API (port 8728) and SSH (console and backups). Allow only the server:
+
+    /user add name=fieldlink group=full address=SERVER-IP password="A-LONG-PASSWORD"
+    /ip service set api disabled=no address=SERVER-IP/32
+    /ip service set ssh disabled=no
+
+The plain API sends its password unencrypted between the server and the router. If that path isn't trusted, enable `api-ssl` on the router and tick *Encrypt the MikroTik API* on the device.
+
+**Ubiquiti.** On the antenna's web page, *Services*, switch on SSH with password login. Covers airMAX M (airOS 6) and AC (airOS 8). UniFi, airFiber, LTU, EdgeRouter and UISP cloud management are not supported.
+
+## 5. Add everything
+
+In *More*: save your device logins, then *Scan a range*, *Add a device*, or *Import a list*. Add a user for each tech, so the log shows who did what.
+
+| Role | Can do |
+|---|---|
+| Viewer | See status and signal |
+| Tech | Change settings, console, restart, backups, see device logins |
+| Admin | All of that, plus devices, logins and users |
+
+## 6. Auto-undo, and the bench test
+
+Before a change, the device saves its current settings and starts its own countdown. If nobody taps **Keep changes** in time, it puts the old settings back and restarts. The countdown runs on the device, so it still works when the change has cut you off.
+
+Know its limits:
+- Going back **restarts the device**, so a forgotten Keep on a tower router drops everyone behind it for a minute or two.
+- On a Ubiquiti antenna, a power cut during the countdown cancels it, and the new settings stay.
+- On a MikroTik, going back also reverses anything else changed on that router during the countdown, from WinBox for instance.
+- It doesn't cover changes made on the device's own web page.
+- MikroTik needs RouterOS 6.43 or newer. From 7.17, `device-mode` can block the scheduler. FieldLink then refuses the change and says why.
+
+Do this on one spare MikroTik and one spare Ubiquiti of each firmware you run:
+1. Status shows the right model, version and signal.
+2. Change the name and keep it. Still there after a restart?
+3. Change it again and **don't** keep it. Does it go back by itself?
+4. Change the IP address to a wrong one and wait. Does it come back on the old address?
+5. *Open its web page* loads and you can log in.
+
+Only then use it on live sites, starting with the easy ones to reach.
+
+## 7. Looking after it
+
+- **Back up the `data` folder**, including `secret.key`. Without that file the saved passwords can't be read. With it, they can, so keep the copy somewhere safe.
+- Device settings are backed up nightly (last 30 different versions). MikroTik backups are text exports: use them to look things up or import by hand. Ubiquiti ones can be restored in the app.
+- Forgot the admin password: stop FieldLink, then `python run.py --reset-password NAME` from the `.venv`.
+- Ports, countdown and other choices are in `settings.ini`.
+- If the server's IP address changes, put the new one in `extra_names` and restart. Phones must then install the new certificate.
+
+| Problem | Look at |
+|---|---|
+| Phone can't open it | VPN on? Can a PC in the office open it? |
+| "No answer on API port" | `/ip service print` on the router: is `api` on, and is the server's IP allowed? |
+| "Identity key has changed" | Normal after a reset or swap: *Edit device > Ports and security > Accept a new identity key* |
+| Web page doesn't open | Allow ports 8801-8810 through the VPN and the server's firewall |
+
+Developers: `pip install pytest`, then `python -m pytest tests`.

@@ -1,0 +1,13 @@
+# The server's own data: users, antenna passwords, keys, backups. Never commit these.
+data/
+*.db
+*.db-*
+*.key
+*.crt
+*.pem
+
+.venv/
+__pycache__/
+.pytest_cache/
+*.zip
+*.bundle
