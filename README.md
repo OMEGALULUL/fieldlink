@@ -169,6 +169,12 @@ Under *More > Text size, colours and contrast*, each person can pick larger text
 
 It is built to work with a screen reader and a keyboard: status is always given in words as well as colour, the Keep countdown is spoken at 60, 30 and 10 seconds, and *More time* restarts it. *Aim antenna* reads the signal aloud every few seconds with a screen reader on, and its tone rises as the signal improves.
 
+### No connection, and updates
+
+- **Red strip:** the phone is offline, or the office server can't be reached. The last readings stay on screen with the time they are from. It reconnects by itself.
+- **Blue strip:** the server was updated. *Update now* reloads the app; *Later* hides it for an hour. It appears within about 20 seconds of running `deploy.sh`. Pushing to GitHub alone doesn't trigger it.
+- The Android app shows the same strip when the server hands out a newer app.
+
 ## 9. Looking after it
 
 - **Back up the `data` folder**, including `secret.key`. Without that file the saved passwords can't be read. With it, they can, so keep the copy somewhere safe.

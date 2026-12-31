@@ -76,7 +76,7 @@ def dev_id(req):
 @allow("anyone")
 async def state(req):
     sv, u = req.app["sv"], req["user"]
-    return web.json_response({"version": VERSION, "demo": sv.s.demo, "setup": not sv.db.one("SELECT 1 FROM users"), "undo_minutes": sv.s.undo_minutes,
+    return web.json_response({"version": VERSION, "demo": sv.s.demo, "setup": not sv.db.one("SELECT 1 FROM users"), "undo_minutes": sv.s.undo_minutes, "apk": install.APK_VERSION,
                               "user": {"id": u["id"], "username": u["username"], "role": u["role"]} if u else None,
                               "certificate": sv.s.https and not sv.s.cert_file})
 
@@ -599,7 +599,7 @@ async def install_page(req):
 @allow("anyone")
 async def install_info(req):
     pin = install.fingerprint(req.app["sv"].s, req)
-    return web.json_response({"address": install.server_address(req), "outside": visitor.through_proxy(req), "certificate": bool(pin), "code": " ".join(re.findall("....", pin[:32]))})
+    return web.json_response({"address": install.server_address(req), "outside": visitor.through_proxy(req), "apk": install.APK_VERSION, "certificate": bool(pin), "code": " ".join(re.findall("....", pin[:32]))})
 
 
 @routes.get("/install-qr.svg")

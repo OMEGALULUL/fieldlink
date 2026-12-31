@@ -1,6 +1,6 @@
 "use strict";
 // ---------- small helpers ----------
-const $app = document.getElementById("app"), $toast = document.getElementById("toast"), $say = document.getElementById("say");
+const $app = document.getElementById("app"), $toast = document.getElementById("toast"), $say = document.getElementById("say"), $strip = document.getElementById("strip");
 let S = {}, devices = [], skew = 0, stopView = () => {}, waitTimer;
 
 // Handlers live on the element, so patch() can swap them without rebuilding it.
@@ -40,6 +40,7 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 const ICONS = {
+  offline: "M3 3l18 18M8.5 8.6A6 6 0 0 0 6 13a4 4 0 0 0 1 7h10M10.6 6.2A6 6 0 0 1 17.7 11 4.5 4.5 0 0 1 20.6 17.6", update: "M12 3v12M7 10l5 5 5-5M5 20h14", online: "M5 13l4 4L19 7",
   back: "M15 4 7 12l8 8", devices: "M12 9v12M8 21h8M7 13a7 7 0 0 1 0-9M17 13a7 7 0 0 0 0-9M12 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2", log: "M5 4h14v16H5zM8 9h8M8 13h8M8 17h5",
   more: "M4 7h16M4 12h16M4 17h16", go: "M9 5l7 7-7 7",
 };
@@ -69,17 +70,55 @@ async function api(path, body, method) {
   let r;
   try {
     r = await fetch("/api/" + path, { redirect: "manual", method: method || (body === undefined ? "GET" : "POST"), headers: { "X-FieldLink": "1", ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, body: body === undefined ? undefined : JSON.stringify(body) });
-  } catch { throw Object.assign(new Error("Can't reach the office server. Check your VPN or signal."), { offline: true }); }
+  } catch { Link.lost(); throw Object.assign(new Error(Link.why()), { offline: true }); }
   if (r.type === "opaqueredirect") { // Cloudflare Access wants a new login, which only a page load can show
     const last = +(sessionStorage.getItem("relogin") || 0);
     if (!document.querySelector("dialog[open]") && Date.now() - last > 30000) { sessionStorage.setItem("relogin", Date.now()); location.reload(); }
     throw Object.assign(new Error("Your Cloudflare login has ended. Reload the page to log in again."), { offline: true });
   }
-  const data = await r.json().catch(() => ({ error: "The server sent something unexpected." }));
+  const data = await r.json().catch(() => null);
+  if (!data && r.status >= 500) { Link.lost(); throw Object.assign(new Error(Link.why()), { offline: true }); } // Cloudflare answering for a server that is off
+  Link.found();
+  if (!data) throw new Error("The server sent something unexpected.");
   if (r.status === 401 && S.user) { S.user = null; closeSheets(); render(); }
   if (!r.ok) throw Object.assign(new Error(data.error), { status: r.status });
   return data;
 }
+// ---------- the strip at the top: no connection, or something new ----------
+const Link = {
+  down: false, misses: 0, good: Date.now(), loaded: "", newest: "", app: +(navigator.userAgent.match(/FieldLinkApp\/(\d+)/) || [])[1] || 0,
+  why: () => navigator.onLine === false ? "Your phone is offline. Check your signal or Wi-Fi." : "Can't reach the office server. Check your signal, and your VPN if you use one.",
+  lost() {
+    // One missed answer is normal on a phone. Look again before saying so.
+    if (++Link.misses === 1 && navigator.onLine !== false) return void setTimeout(Link.beat, 1200);
+    if (!Link.down) { Link.down = true; Link.back = false; say(Link.why()); }
+    Link.draw();
+  },
+  found() {
+    const was = Link.down; Link.good = Date.now(); Link.misses = 0; Link.down = false;
+    if (was) { Link.back = true; say("Back online"); setTimeout(() => { Link.back = false; Link.draw(); }, 4000); Link.draw(); if (!S.version) boot(); }
+  },
+  async beat() {
+    try { const s = await api("state"); Link.loaded ||= s.version; Link.newest = s.version; Link.apk = s.apk; Link.draw(); } catch { /* api() has already noted it */ }
+  },
+  later(what) { try { sessionStorage.setItem("later-" + what, Date.now()); } catch { /* fine, it just asks again */ } Link.draw(); },
+  waiting(what) { try { return Date.now() - (sessionStorage.getItem("later-" + what) || 0) < 3600000; } catch { return false; } },
+  draw() {
+    const row = (kind, mark, title, text, ...buttons) => h("div", { class: "strip " + kind }, h("div", {}, icon(mark, 26), h("p", {}, h("b", {}, title), text && " ", text), buttons.length ? h("div", { class: "side" }, buttons) : ""));
+    const at = new Date(Link.good).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), fresh = Link.loaded && Link.newest !== Link.loaded;
+    patch($strip, Link.down ? row("off", "offline", navigator.onLine === false ? "Your phone is offline." : "Can't reach the office server.", S.user ? `What you see is from ${at}. Trying again by itself.` : "Trying again by itself.")
+      : Link.back ? row("on", "online", "Back online.", "")
+      : fresh && !Link.waiting(Link.newest) ? row("new", "update", `FieldLink ${Link.newest} is ready.`, "", h("button", { onclick: () => { Link.loaded = ""; location.reload(); } }, "Update now"), h("button", { onclick: () => Link.later(Link.newest) }, "Later"))
+      : Link.app && Link.app < Link.apk && !Link.waiting("apk" + Link.apk) ? row("new", "update", "A newer Android app is ready.", "", h("button", { onclick: () => location.href = "/install" }, "Update"), h("button", { onclick: () => Link.later("apk" + Link.apk) }, "Later")) : "");
+    document.documentElement.style.setProperty("--strip", $strip.offsetHeight + "px");
+  },
+};
+addEventListener("offline", () => { Link.misses = 1; Link.lost(); });
+addEventListener("online", () => Link.beat());
+addEventListener("resize", () => Link.draw());
+document.addEventListener("visibilitychange", () => { if (!document.hidden) Link.beat(); });
+(function pulse() { setTimeout(async () => { if (!document.hidden) await Link.beat(); pulse(); }, Link.down ? 4000 : 20000); })();
+
 const can = role => ["viewer", "tech", "admin"].indexOf(S.user.role) >= ["viewer", "tech", "admin"].indexOf(role);
 const kindName = k => k === "mikrotik" ? "MikroTik" : "Ubiquiti";
 const when = t => new Date(t * 1000).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -269,7 +308,7 @@ function tabStatus(page, d) {
   return every(5000, async () => {
     let s;
     try { s = await api(`devices/${d.id}/status`); got = true; }
-    catch (e) { patch(out, h("div", { class: "panel" }, h("h2", { class: "bad" }, got ? "Lost contact" : "Can't reach it"), h("p", { style: "margin-top:4px" }, e.message))); return; }
+    catch (e) { if (e.offline && got) return; patch(out, h("div", { class: "panel" }, h("h2", { class: "bad" }, got ? "Lost contact" : "Can't reach it"), h("p", { style: "margin-top:4px" }, e.message))); return; }
     const r = s.radios[0];
     patch(out,
       d.notes ? h("div", { class: "panel" }, h("h2", {}, "Site notes"), h("p", { style: "white-space:pre-wrap" }, d.notes)) : "",
@@ -317,7 +356,7 @@ function tabTrouble(page, d) {
   const update = async () => {
     let r;
     try { r = await api(`devices/${d.id}/health`); }
-    catch (e) { const msg = h("div", { class: "panel", "data-key": "lost" }, h("h2", { class: "bad" }, shown ? "Lost contact" : "Can't reach it"), h("p", { style: "margin-top:4px" }, e.message)); if (!shown) patch(out, msg); else if (!out.querySelector("[data-key=lost]")) out.prepend(msg); return; }
+    catch (e) { if (e.offline && shown) return; const msg = h("div", { class: "panel", "data-key": "lost" }, h("h2", { class: "bad" }, shown ? "Lost contact" : "Can't reach it"), h("p", { style: "margin-top:4px" }, e.message)); if (!shown) patch(out, msg); else if (!out.querySelector("[data-key=lost]")) out.prepend(msg); return; }
     const gapFacts = () => facts(r.outages.map(o => [when(o.since), o.until ? `for ${span(o.until - o.since)}` : "until now"]));
     pinger.hidden = !r.reachable;
     if (!r.reachable) {
@@ -572,7 +611,7 @@ function viewMore() {
     h("div", { class: "group" }, h("h2", {}, S.user.username)), h("ul", { class: "list" },
       row("Change my password", "", () => sheet("Change my password", [field("Current password", text("old", "", { type: "password", autocomplete: "current-password", required: true })), field("New password", text("new", "", { type: "password", autocomplete: "new-password", required: true }), "At least 10 characters.")], { label: "Change", submit: async f => { await api("password", { old: f.old.value, new: f.new.value }); toast("Password changed."); } })),
       row("Log out", "", async () => { await api("logout", {}).catch(() => {}); S.user = null; boot(); })),
-    h("p", { class: "soft small", style: "margin-top:20px" }, `FieldLink ${S.version}${S.demo ? ", demo" : ""}`));
+    h("p", { class: "soft small", style: "margin-top:20px" }, `FieldLink ${Link.loaded}${S.demo ? ", demo" : ""}`));
 }
 async function connectSheet() {
   const saved = await api("login-names").catch(e => (oops(e), null)); if (!saved) return;
@@ -670,7 +709,7 @@ async function render() {
 }
 window.addEventListener("hashchange", () => { closeSheets(); scrollTo(0, 0); render(); });
 async function boot() {
-  try { S = await api("state"); } catch (e) { $app.replaceChildren(h("div", { class: "page" }, h("div", { class: "empty" }, h("h2", {}, "No connection"), h("p", {}, e.message), h("div", { class: "btns" }, h("button", { class: "btn main", onclick: boot }, "Try again"))))); return; }
+  try { S = await api("state"); Link.loaded ||= S.version; Link.newest = S.version; Link.apk = S.apk; Link.draw(); } catch (e) { $app.replaceChildren(h("div", { class: "page" }, h("div", { class: "empty" }, h("h2", {}, "No connection"), h("p", {}, e.message), h("div", { class: "btns" }, h("button", { class: "btn main", onclick: boot }, "Try again"))))); return; }
   render();
 }
 navigator.serviceWorker?.register("/sw.js").catch(() => {});

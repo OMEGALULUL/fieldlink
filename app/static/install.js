@@ -11,8 +11,10 @@
   $("reach").hidden = !!i.outside;
   if (i.code) $("code").textContent = i.code; else $("codebox").hidden = true;
   if (!i.certificate) { $("byprofile").hidden = true; $("sharetitle").hidden = true; } else $("byshare").hidden = true; // Safari alone can't trust the server's own certificate
-  $("cert").hidden = !i.certificate;
+  $("cert").hidden = !i.certificate || inside;
   if (iphone && /CriOS|FxiOS|EdgiOS|OPiOS|DuckDuckGo/.test(ua)) show("safari");
+  const app = +(ua.match(/FieldLinkApp\/(\d+)/) || [])[1] || 0;
+  if (app && app < i.apk) { $(app >= 3 ? "updatesold" : "updates").hidden = true; return show("newer"); }
   if (inside) return show("inside");
   if (android) show("android"); else if (iphone) show("iphone"); else { show("computer", "android", "iphone"); return; }
   show("others");

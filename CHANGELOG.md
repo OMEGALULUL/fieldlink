@@ -1,5 +1,10 @@
 # Changes
 
+## 1.6.0
+- A red strip shows when the phone is offline or the office server can't be reached. What was on screen stays, with the time it is from, and it reconnects by itself.
+- A blue strip shows when the server has a newer FieldLink, with Update now and Later. It never reloads by itself.
+- The Android app (1.2) says when a newer app is ready and hands it to Android's installer.
+
 ## 1.5.0
 - Works from any network through a Cloudflare tunnel with Cloudflare Access: the whole app, the antennas' own web pages and both phone installs.
 - Refuses visitors who come through Cloudflare without Access in front.

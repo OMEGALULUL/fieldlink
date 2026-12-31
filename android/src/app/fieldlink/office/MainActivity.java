@@ -58,7 +58,7 @@ public class MainActivity extends Activity {
     private WebView web, popup;
     private View popupBox, cover;
     private ValueCallback<Uri[]> picking;
-    private boolean failed;
+    private boolean failed, unreachable;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -75,6 +75,16 @@ public class MainActivity extends Activity {
         root.addView(web, fill());
         if (address().isEmpty()) askAddress("Where is your office server?", "Type the address FieldLink shows on the server. Your office can also give you a link that fills this in.");
         else if (state == null || web.restoreState(state) == null) web.loadUrl(address());
+    }
+
+    /** The server compares this with the app it hands out, to say when a newer one is ready. */
+    @SuppressWarnings("deprecation")
+    private int version() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            return 0;
+        }
     }
 
     private String address() {
@@ -112,13 +122,19 @@ public class MainActivity extends Activity {
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        s.setUserAgentString(s.getUserAgentString() + " FieldLinkApp/1");
+        s.setUserAgentString(s.getUserAgentString() + " FieldLinkApp/" + version());
         v.setBackgroundColor(color(R.color.back));
         v.setWebViewClient(new Pages());
         v.setWebChromeClient(new Windows());
         v.setDownloadListener(new DownloadListener() {
             @Override public void onDownloadStart(String url, String agent, String disposition, String mime, long length) {
-                if (ours(url)) download(url, agent, disposition, mime);
+                if (!ours(url)) return;
+                if (isUpdate(url) && Build.VERSION.SDK_INT < 29) { // these need the browser to pass a file to the installer
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE));
+                } else {
+                    if (isUpdate(url)) say("Downloading the update");
+                    download(url, agent, disposition, mime);
+                }
             }
         });
         return v;
@@ -167,7 +183,7 @@ public class MainActivity extends Activity {
         }
 
         @Override public void onPageStarted(WebView v, String url, Bitmap icon) {
-            if (v == web) failed = false;
+            if (v == web) failed = unreachable = false;
         }
 
         @Override public void onPageFinished(WebView v, String url) {
@@ -176,8 +192,8 @@ public class MainActivity extends Activity {
 
         @Override public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
             if (v != web || !request.isForMainFrame() || failed) return;
-            failed = true;
-            explain("Can't reach the office", "Check that you have signal, and that your VPN is on if your office uses one. Then try again.\n\nOffice server: " + address(), true);
+            failed = unreachable = true;
+            explain("You're offline, or the office can't be reached", "Check that you have signal, and that your VPN is on if your office uses one. Then try again.\n\nOffice server: " + address(), true);
         }
     }
 
@@ -285,6 +301,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         web.onResume();
+        if (unreachable && cover != null && !address().isEmpty()) web.loadUrl(address()); // back from switching on Wi-Fi or the VPN
     }
 
     @Override protected void onDestroy() {
@@ -296,11 +313,16 @@ public class MainActivity extends Activity {
 
     // ---------- saving files, such as a device backup ----------
 
+    private static boolean isUpdate(String url) {
+        return "/fieldlink.apk".equals(Uri.parse(url).getPath());
+    }
+
     private void download(final String url, final String agent, final String disposition, final String mime) {
         final String name = URLUtil.guessFileName(url, disposition, mime), cookies = CookieManager.getInstance().getCookie(url), pin = pin();
         new Thread(new Runnable() {
             @Override public void run() {
                 String message;
+                final Uri[] saved = {null};
                 HttpURLConnection c = null;
                 try {
                     c = (HttpURLConnection) new URL(url).openConnection();
@@ -311,12 +333,13 @@ public class MainActivity extends Activity {
                     if (cookies != null) c.setRequestProperty("Cookie", cookies);
                     c.setRequestProperty("User-Agent", agent);
                     if (c.getResponseCode() != 200) throw new IOException("answer " + c.getResponseCode());
-                    try (InputStream in = c.getInputStream(); OutputStream out = newFile(name, mime)) {
+                    try (InputStream in = c.getInputStream(); OutputStream out = newFile(name, mime, saved)) {
                         byte[] b = new byte[16384];
                         for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
                     }
                     message = "Saved " + name + (Build.VERSION.SDK_INT >= 29 ? " in Downloads, FieldLink" : " in FieldLink's own files");
                 } catch (Exception e) {
+                    saved[0] = null;
                     message = "Couldn't save " + name + ". Try again.";
                 } finally {
                     if (c != null) c.disconnect();
@@ -324,14 +347,22 @@ public class MainActivity extends Activity {
                 final String done = message;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
-                        say(done);
+                        if (!isUpdate(url) || saved[0] == null) {
+                            say(done);
+                            return;
+                        }
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(saved[0], "application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                        } catch (ActivityNotFoundException | SecurityException e) {
+                            say(done + ". Open it there to update.");
+                        }
                     }
                 });
             }
         }).start();
     }
 
-    private OutputStream newFile(String name, String mime) throws IOException {
+    private OutputStream newFile(String name, String mime, Uri[] saved) throws IOException {
         if (Build.VERSION.SDK_INT >= 29) {
             ContentValues v = new ContentValues();
             v.put("_display_name", name);
@@ -340,6 +371,7 @@ public class MainActivity extends Activity {
             Uri at = getContentResolver().insert(Uri.parse("content://media/external/downloads"), v);
             OutputStream out = at == null ? null : getContentResolver().openOutputStream(at);
             if (out == null) throw new IOException("no place to save");
+            saved[0] = at;
             return out;
         }
         return new FileOutputStream(new File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), name));

@@ -110,7 +110,7 @@ def test_through_a_cloudflare_tunnel(tmp_path):
             assert (await c.get(base + "/", headers=IN)).status == 200 and (await c.get(base + "/")).status == 200
             # the phone apps get the public name and trust its real certificate
             info = await (await c.get(base + "/api/install", headers=IN)).json()
-            assert info == {"address": "https://fieldlink.office.co.za", "outside": True, "certificate": False, "code": ""}
+            assert info == {"address": "https://fieldlink.office.co.za", "outside": True, "certificate": False, "code": "", "apk": install.APK_VERSION}
             assert b"https://fieldlink.office.co.za\n" in await (await c.get(base + "/fieldlink.apk", headers=IN)).read()
             prof = plistlib.loads(await (await c.get(base + "/fieldlink.mobileconfig", headers=IN)).read())
             assert [p["PayloadType"] for p in prof["PayloadContent"]] == ["com.apple.webClip.managed"]
@@ -164,7 +164,7 @@ def test_install_page_and_downloads(tmp_path):
         async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as c, aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as other:
             assert (await c.get(base + "/install")).status == 200
             info = await (await c.get(base + "/api/install", headers={"Host": "10.9.8.7:8450"})).json()
-            assert info == {"address": "http://10.9.8.7:8450", "certificate": False, "code": "", "outside": False}
+            assert info == {"address": "http://10.9.8.7:8450", "certificate": False, "code": "", "outside": False, "apk": install.APK_VERSION}
             # "this computer" means nothing to a phone, and a tunnel adds the s
             assert "127.0.0.1" not in (await (await c.get(base + "/api/install")).json())["address"]
             assert (await (await c.get(base + "/api/install", headers={"Host": "links.example.com", "X-Forwarded-Proto": "https"})).json())["address"] == "https://links.example.com"
@@ -213,3 +213,12 @@ def test_iphone_profile(tmp_path):
     from cryptography import x509
     assert x509.load_der_x509_certificate(ca["PayloadContent"]).extensions.get_extension_for_class(x509.BasicConstraints).value.ca
     assert two == plistlib.loads(install.iphone_profile(sv.s, "https://10.0.0.5:8450")), "installing again replaces, not duplicates"
+
+
+def test_app_version_is_the_same_everywhere():
+    """Phones are told to update by comparing these, so they must not drift apart."""
+    import re
+    manifest = (Path(__file__).parent.parent / "android/AndroidManifest.xml").read_text()
+    assert int(re.search(r'versionCode="(\d+)"', manifest)[1]) == install.APK_VERSION
+    if shutil.which("aapt"):
+        assert f"versionCode='{install.APK_VERSION}'" in quiet("aapt", "dump", "badging", str(install.APK))[1], "rebuild it with android/build.sh"

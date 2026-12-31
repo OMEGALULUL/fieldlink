@@ -10,6 +10,7 @@ from .visitor import through_proxy
 
 HERE = Path(__file__).parent
 APK = HERE / "fieldlink.apk"
+APK_VERSION = 3  # versionCode in android/AndroidManifest.xml: phones with an older app are told to update
 ENTRY, PADDING, MAGIC = 0x464C4E4B, 0x42726577, b"APK Sig Block 42"
 
 
