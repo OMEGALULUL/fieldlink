@@ -6,6 +6,7 @@ import aiohttp
 from aiohttp import web
 
 from .common import DeviceError, is_public, token_hash
+from .visitor import UNPROTECTED, unprotected
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length"}
 COOKIE = "fieldlink"
@@ -32,16 +33,16 @@ class WebPages:
         if self.client:
             await self.client.close()
 
-    async def lend(self, dev, session) -> int:
+    async def lend(self, dev, session, ports=None) -> int:
         if self.client is None:
             self.client = aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(ssl=_device_tls(), limit_per_host=4), cookie_jar=aiohttp.DummyCookieJar(),
                 auto_decompress=False, timeout=aiohttp.ClientTimeout(total=300, connect=10))
         base = await self._find(dev)
-        now, ports = time.time(), self.sv.s.webpage_ports
-        mine = [p for p, l in self.leases.items() if l["device"] == dev["id"] and l["session"] == session]
+        now, ports = time.time(), ports or self.sv.s.webpage_ports
+        mine = [p for p, l in self.leases.items() if p in ports and l["device"] == dev["id"] and l["session"] == session]
         free = [p for p in ports if p not in self.leases] or sorted(
-            (p for p, l in self.leases.items() if now - l["used"] > IDLE), key=lambda p: self.leases[p]["used"])
+            (p for p, l in self.leases.items() if p in ports and now - l["used"] > IDLE), key=lambda p: self.leases[p]["used"])
         if not (mine or free):
             raise DeviceError("Every web page slot is in use. Wait for a colleague to finish, or add ports to webpage_ports in settings.ini.")
         port = (mine or free)[0]
@@ -66,7 +67,7 @@ class WebPages:
 
     def ticket(self, port) -> str:
         t, held = secrets.token_urlsafe(24), self.leases[port]["tickets"]
-        held[t] = time.time() + 60
+        held[t] = time.time() + 300  # long enough to pass a Cloudflare login on the way
         return t
 
     async def _find(self, dev) -> str:
@@ -94,30 +95,33 @@ class WebPages:
             del self.leases[p]
 
     async def handle(self, req: web.Request, port):
+        if unprotected(req, self.sv.s):
+            return web.Response(status=403, text=UNPROTECTED)
         lease, tok, pass_name = self.leases.get(port), req.cookies.get(COOKIE), f"flpass{port}"
         live = lease and self.sv.db.one("SELECT 1 FROM sessions WHERE token=? AND expires>?", lease["session"], time.time())
-        if live and (t := req.query.get(TICKET)):  # good once, for a minute, then swapped for a cookie
+        if live and (t := req.query.get(TICKET)):  # good once, then swapped for a cookie
             if lease["tickets"].pop(t, 0) > time.time():
                 res = web.Response(status=302, headers={"Location": "/", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
-                res.set_cookie(pass_name, lease["pass"], httponly=True, samesite="Strict", secure=req.secure, path="/")
+                res.set_cookie(pass_name, lease["pass"], httponly=True, samesite="Lax", secure=req.secure, path="/")
                 return res
         ok = live and ((tok and lease["session"] == token_hash(tok)) or secrets.compare_digest(req.cookies.get(pass_name, "").encode(), lease["pass"].encode()))
         if not ok or time.time() - lease["used"] > IDLE:
             return web.Response(status=403, text="This page has expired. Go back to FieldLink and open it again.")
         lease["used"], base = time.time(), lease["base"]
-        prefix, own = f"fl{port}_", f"{req.scheme}://{req.host}"
-        headers = [(k, v) for k, v in req.headers.items() if k.lower() not in HOP | {"host", "cookie", "origin", "referer"}]
+        prefix, own = f"fl{port}_", re.compile(rf"^https?://{re.escape(req.host)}")
+        headers = [(k, v) for k, v in req.headers.items() if k.lower() not in HOP | {"host", "cookie", "origin", "referer", "cdn-loop", "forwarded"}
+                   and not k.lower().startswith(("cf-", "x-forwarded-"))]  # Cloudflare's login proof is none of the antenna's business
         cookies = []
         for part in "; ".join(req.headers.getall("Cookie", [])).split(";"):
             name, eq, val = part.strip().partition("=")
-            if not eq or name == COOKIE or name.startswith("flpass") or (re.match(r"fl\d+_", name) and not name.startswith(prefix)):
+            if not eq or name == COOKIE or name.startswith(("flpass", "CF_")) or (re.match(r"fl\d+_", name) and not name.startswith(prefix)):
                 continue  # never hand our login, or another antenna's, to this one
             cookies.append(f"{name.removeprefix(prefix)}={val}")
         if cookies:
             headers.append(("Cookie", "; ".join(cookies)))
         for h in ("Origin", "Referer"):
             if v := req.headers.get(h):
-                headers.append((h, v.replace(own, base, 1)))
+                headers.append((h, own.sub(lambda _: base, v)))
         body = await req.read() if req.can_read_body else None
         try:
             async with self.client.request(req.method, base + req.raw_path, headers=headers, data=body, allow_redirects=False,
@@ -139,7 +143,7 @@ class WebPages:
                     elif low in HOP - {"content-length"} or low in ("strict-transport-security", "cache-control", "expires", "etag", "last-modified"):
                         continue
                     out.headers.add(k, v)
-                out.headers["Cache-Control"] = "no-store"  # the same port shows other devices later
+                out.headers["Cache-Control"] = "no-store, no-transform"  # Cloudflare must not rewrite it, and the same port shows other devices later
                 await out.prepare(req)
                 if req.method != "HEAD":
                     async for chunk in r.content.iter_chunked(65536):

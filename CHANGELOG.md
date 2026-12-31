@@ -1,5 +1,12 @@
 # Changes
 
+## 1.5.0
+- Works from any network through a Cloudflare tunnel with Cloudflare Access: the whole app, the antennas' own web pages and both phone installs.
+- Refuses visitors who come through Cloudflare without Access in front.
+- The log and the login lockout use the visitor's own address, not the tunnel's.
+- Cloudflare's login proof is never passed on to an antenna.
+- Android app 1.1: shows the Cloudflare login inside the app.
+
 ## 1.4.0
 - Android app: download it from the server's /install page. It already knows your server, with nothing to type.
 - iPhone: one profile adds the icon and trusts the server's certificate.

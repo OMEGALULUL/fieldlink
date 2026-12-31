@@ -85,10 +85,16 @@ public class MainActivity extends Activity {
         return prefs.getString("pin", "");
     }
 
+    /** The office server itself, or the hostnames beside it that a tunnel uses for devices' own pages. */
     private boolean ours(String url) {
         Uri u = Uri.parse(url == null ? "" : url);
-        String host = Uri.parse(address()).getHost();
-        return host != null && host.equalsIgnoreCase(u.getHost()) && ("https".equals(u.getScheme()) || "http".equals(u.getScheme()));
+        return ("https".equals(u.getScheme()) || "http".equals(u.getScheme())) && Hosts.ours(Uri.parse(address()).getHost(), u.getHost());
+    }
+
+    /** Pages that may open in here: ours, and the Cloudflare login that can stand in front of them. */
+    private boolean inside(String url) {
+        Uri u = Uri.parse(url == null ? "" : url);
+        return ours(url) || ("https".equals(u.getScheme()) && Hosts.login(u.getHost()));
     }
 
     // ---------- the web pages ----------
@@ -121,7 +127,7 @@ public class MainActivity extends Activity {
     private final class Pages extends WebViewClient {
         @SuppressWarnings("deprecation") // the older form is called on every version
         @Override public boolean shouldOverrideUrlLoading(WebView v, String url) {
-            if (ours(url) || url.startsWith("about:")) return false;
+            if (inside(url) || url.startsWith("about:")) return false;
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE));
             } catch (ActivityNotFoundException | SecurityException e) {
@@ -165,13 +171,13 @@ public class MainActivity extends Activity {
         }
 
         @Override public void onPageFinished(WebView v, String url) {
-            if (v == web && !failed && cover != null && ours(url)) uncover();
+            if (v == web && !failed && cover != null && inside(url)) uncover();
         }
 
         @Override public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
             if (v != web || !request.isForMainFrame() || failed) return;
             failed = true;
-            explain("Can't reach the office", "Check that your VPN is on and that you have signal, then try again.\n\nOffice server: " + address(), true);
+            explain("Can't reach the office", "Check that you have signal, and that your VPN is on if your office uses one. Then try again.\n\nOffice server: " + address(), true);
         }
     }
 

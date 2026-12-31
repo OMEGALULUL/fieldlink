@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#0a2538">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="FieldLink">
-<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="manifest" href="/static/manifest.webmanifest" crossorigin="use-credentials">
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
 <script src="/static/display.js"></script>
@@ -22,7 +22,7 @@
 
   <section id="computer" class="panel" hidden>
     <h2>Scan this with the phone</h2>
-    <p>The phone must be on the office network or its VPN.</p>
+    <p id="reach">The phone must be on the office network or its VPN.</p>
     <img id="qr" alt="QR code that opens this page on a phone">
     <p>Or type this on the phone: <b id="address"></b></p>
   </section>

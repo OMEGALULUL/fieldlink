@@ -68,8 +68,13 @@ function land() {
 async function api(path, body, method) {
   let r;
   try {
-    r = await fetch("/api/" + path, { method: method || (body === undefined ? "GET" : "POST"), headers: { "X-FieldLink": "1", ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+    r = await fetch("/api/" + path, { redirect: "manual", method: method || (body === undefined ? "GET" : "POST"), headers: { "X-FieldLink": "1", ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, body: body === undefined ? undefined : JSON.stringify(body) });
   } catch { throw Object.assign(new Error("Can't reach the office server. Check your VPN or signal."), { offline: true }); }
+  if (r.type === "opaqueredirect") { // Cloudflare Access wants a new login, which only a page load can show
+    const last = +(sessionStorage.getItem("relogin") || 0);
+    if (!document.querySelector("dialog[open]") && Date.now() - last > 30000) { sessionStorage.setItem("relogin", Date.now()); location.reload(); }
+    throw Object.assign(new Error("Your Cloudflare login has ended. Reload the page to log in again."), { offline: true });
+  }
   const data = await r.json().catch(() => ({ error: "The server sent something unexpected." }));
   if (r.status === 401 && S.user) { S.user = null; closeSheets(); render(); }
   if (!r.ok) throw Object.assign(new Error(data.error), { status: r.status });
@@ -344,8 +349,8 @@ function tabTrouble(page, d) {
 async function openPage(e, d) {
   const w = window.open("", "_blank"); // opened now, or phones block it as a pop-up
   try {
-    const { port, ticket } = await busy(e.currentTarget, "Opening", () => api(`devices/${d.id}/webpage`, {}));
-    const url = `${location.protocol}//${location.hostname}:${port}/`;
+    const { port, ticket, url: outside } = await busy(e.currentTarget, "Opening", () => api(`devices/${d.id}/webpage`, {}));
+    const url = outside || `${location.protocol}//${location.hostname}:${port}/`;
     if (w) w.location = `${url}?fieldlink_ticket=${ticket}`;
     const login = h("div");
     sheet("The device's own page", [h("p", { style: "margin-top:8px" }, "It opened in a new tab. Changes made there don't have auto-undo."), h("p", { style: "margin-top:8px" }, h("a", { href: url, target: "_blank", rel: "noopener" }, "Open it again")), login], {

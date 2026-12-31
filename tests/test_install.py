@@ -16,6 +16,7 @@ from tests.test_fieldlink import add, make, run, tables
 JAVA = Path(__file__).parent.parent / "android/src/app/fieldlink/office"
 MAIN = """package app.fieldlink.office;
 public class Try { public static void main(String[] a) throws Exception {
+  if (a[0].equals("ours")) { System.out.println(Hosts.ours(a[1], a[2])); return; }
   if (a[0].equals("read")) { ApkConfig c = ApkConfig.read(a[1]); System.out.println(c == null ? "none" : c.address + " " + c.pin); return; }
   java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(a[1]).openConnection(java.net.Proxy.NO_PROXY); Pin.apply(c, a[2]);
   try { System.out.println(c.getResponseCode()); } catch (javax.net.ssl.SSLException e) { System.out.println("refused"); } } }"""
@@ -32,7 +33,7 @@ def java(tmp_path_factory):
         pytest.skip("needs a JDK")
     d = tmp_path_factory.mktemp("java")
     (d / "Try.java").write_text(MAIN)
-    assert quiet("javac", "-d", str(d), str(JAVA / "ApkConfig.java"), str(JAVA / "Pin.java"), str(d / "Try.java"))[0] == 0
+    assert quiet("javac", "-d", str(d), str(JAVA / "ApkConfig.java"), str(JAVA / "Pin.java"), str(JAVA / "Hosts.java"), str(d / "Try.java"))[0] == 0
     return lambda *a: quiet("java", "-cp", str(d), "app.fieldlink.office.Try", *a)[1]
 
 
@@ -69,6 +70,86 @@ def test_app_trusts_only_this_server(tmp_path, java):
     run(go())
 
 
+def test_app_knows_which_hosts_are_ours(java):
+    ours = lambda server, host: java("ours", server, host) == "true"
+    me = "fieldlink.office.co.za"
+    assert ours(me, me) and ours(me, "FieldLink-3.office.co.za") and ours("10.0.0.5", "10.0.0.5")
+    for other in ("office.co.za", "fieldlink-x.office.co.za", "fieldlink-1.evil.co.za", "evil.fieldlink-1.office.co.za", "fieldlink-1office.co.za", "fieldlink-.office.co.za", "xfieldlink-1.office.co.za"):
+        assert not ours(me, other), other
+    assert not ours("10.0.0.5", "10-1.0.0.5")
+
+
+CF = {"Host": "fieldlink.office.co.za", "Cf-Ray": "8f1", "Cf-Connecting-Ip": "105.1.2.3", "X-Forwarded-Proto": "https"}
+IN = {**CF, "Cf-Access-Jwt-Assertion": "proof"}
+
+
+def test_through_a_cloudflare_tunnel(tmp_path):
+    async def go():
+        sv = make(tmp_path)
+        sv.s.https, sv.s.webpage_ports, sv.s.tunnel_webpages = True, [18821, 18822], 1
+        for name in ("tom", "sam"):
+            sv.db.run("INSERT INTO users(username,password,role) VALUES(?,?,'tech')", name, hash_password("long-password"))
+        port = (await RouterWire(RouterModel(tables())).start()).port
+        one, two = add(sv, "mikrotik", port), sv.db.run("INSERT INTO devices(name,host,kind,login_id,api_port) VALUES('b','127.0.0.2','mikrotik',1,?)", port)
+        tls = make_context(sv.s)
+        r = web.AppRunner(make_app(sv, tls, "X")); await r.setup(); site = web.TCPSite(r, "127.0.0.1", 0, ssl_context=tls); await site.start()
+        base = f"https://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+        got = []
+
+        async def page(req):
+            got.append(dict(req.headers))
+            return web.Response(text="antenna")
+        dapp = web.Application(); dapp.router.add_route("*", "/{p:.*}", page); dr = web.AppRunner(dapp); await dr.setup()
+        ds = web.TCPSite(dr, "127.0.0.1", 0); await ds.start(); at = ds._server.sockets[0].getsockname()[1]
+        sv.db.run("UPDATE devices SET web_port=?, host='127.0.0.1' WHERE id=?", at, one)
+        conn = lambda: aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False), cookie_jar=aiohttp.DummyCookieJar())
+        async with conn() as c:
+            # without Access in front, nothing opens, not even the login page or the app download
+            for path in ("/", "/install", "/api/state", "/fieldlink.apk", "/static/app.js"):
+                assert (await c.get(base + path, headers=CF)).status == 403, path
+            assert (await c.get(base + "/", headers=IN)).status == 200 and (await c.get(base + "/")).status == 200
+            # the phone apps get the public name and trust its real certificate
+            info = await (await c.get(base + "/api/install", headers=IN)).json()
+            assert info == {"address": "https://fieldlink.office.co.za", "outside": True, "certificate": False, "code": ""}
+            assert b"https://fieldlink.office.co.za\n" in await (await c.get(base + "/fieldlink.apk", headers=IN)).read()
+            prof = plistlib.loads(await (await c.get(base + "/fieldlink.mobileconfig", headers=IN)).read())
+            assert [p["PayloadType"] for p in prof["PayloadContent"]] == ["com.apple.webClip.managed"]
+            assert (await (await c.get(base + "/api/install")).json())["certificate"], "at the office nothing changes"
+            # the log and the lockout go by the visitor, not by the tunnel
+            H = {"X-FieldLink": "1"}
+            login = lambda pw, ip="105.1.2.3": c.post(base + "/api/login", json={"username": "tom", "password": pw}, headers={**IN, **H, "Cf-Connecting-Ip": ip})
+            for _ in range(7):
+                last = await login("wrong", "41.9.9.9")
+            assert last.status == 409
+            ok = await login("long-password")
+            assert ok.status == 200 and sv.db.one("SELECT detail FROM audit WHERE action='Logged in'")["detail"] == "from 105.1.2.3"
+            me = {**IN, **H, "Cookie": ok.headers["Set-Cookie"].split(";")[0]}
+            # a device's own page gets a hostname of its own, and only as many as the tunnel has
+            lent = await (await c.post(base + f"/api/devices/{one}/webpage", json={}, headers=me)).json()
+            assert lent["url"] == "https://fieldlink-1.office.co.za/" and lent["port"] == 18821
+            own, page1 = "https://127.0.0.1:18821", {**IN, "Host": "fieldlink-1.office.co.za"}
+            assert (await c.get(own + "/", headers={**page1, "Cookie": "CF_Authorization=abc"})).status == 403
+            step = await c.get(f"{own}/?fieldlink_ticket={lent['ticket']}", headers=page1, allow_redirects=False)
+            cookie = step.headers["Set-Cookie"].split(";")[0]
+            assert "SameSite=Lax" in step.headers["Set-Cookie"] and "HttpOnly" in step.headers["Set-Cookie"] and "Secure" in step.headers["Set-Cookie"]
+            res = await c.post(own + "/save", data=b"x", headers={**page1, "Cookie": f"{cookie}; CF_Authorization=abc; fl18821_SID=7", "Origin": "https://fieldlink-1.office.co.za", "Referer": "https://fieldlink-1.office.co.za/a"})
+            assert await res.text() == "antenna"
+            seen = got[-1]
+            assert seen["Cookie"] == "SID=7" and seen["Origin"] == f"http://127.0.0.1:{at}" and seen["Referer"] == f"http://127.0.0.1:{at}/a", seen
+            assert not [k for k in seen if k.lower().startswith(("cf-", "x-forwarded"))] and "proof" not in str(seen) and "abc" not in str(seen)
+            assert (await c.get(own + "/", headers={**page1, "Cookie": cookie, "Cf-Access-Jwt-Assertion": ""})).status == 403
+            assert (await c.get(own + "/", headers={**{k: v for k, v in page1.items() if "Jwt" not in k}, "Cookie": cookie})).status == 403
+            sam = await c.post(base + "/api/login", json={"username": "sam", "password": "long-password"}, headers={**IN, **H})
+            sv.db.run("UPDATE devices SET web_port=?, host='127.0.0.1', api_port=api_port WHERE id=?", at, two)
+            full = await c.post(base + f"/api/devices/{two}/webpage", json={}, headers={**IN, **H, "Cookie": sam.headers["Set-Cookie"].split(";")[0]})
+            assert full.status == 409 and "in use" in (await full.json())["error"]
+            sv.s.tunnel_webpages = 0
+            none = await c.post(base + f"/api/devices/{one}/webpage", json={}, headers=me)
+            assert none.status == 409 and "tunnel" in (await none.json())["error"]
+        await r.cleanup(); await dr.cleanup()
+    run(go())
+
+
 def test_install_page_and_downloads(tmp_path):
     async def go():
         sv = make(tmp_path)
@@ -83,7 +164,7 @@ def test_install_page_and_downloads(tmp_path):
         async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as c, aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as other:
             assert (await c.get(base + "/install")).status == 200
             info = await (await c.get(base + "/api/install", headers={"Host": "10.9.8.7:8450"})).json()
-            assert info == {"address": "http://10.9.8.7:8450", "certificate": False, "code": ""}
+            assert info == {"address": "http://10.9.8.7:8450", "certificate": False, "code": "", "outside": False}
             # "this computer" means nothing to a phone, and a tunnel adds the s
             assert "127.0.0.1" not in (await (await c.get(base + "/api/install")).json())["address"]
             assert (await (await c.get(base + "/api/install", headers={"Host": "links.example.com", "X-Forwarded-Proto": "https"})).json())["address"] == "https://links.example.com"

@@ -2,7 +2,7 @@
 
 Techs open FieldLink on their phones. It runs on a server in your office, and that server does the talking to your MikroTik and Ubiquiti (airMAX) devices. The phones never touch the antennas directly.
 
-    phone  --VPN-->  office router  -->  FieldLink server  -->  antennas and routers
+    phone, anywhere  -->  Cloudflare tunnel or VPN  -->  FieldLink server in the office  -->  antennas and routers
 
 **Tested so far only against simulated devices.** Try it on a spare antenna on the bench before you use it on a tower. The checklist is in step 6.
 
@@ -31,9 +31,33 @@ The server must stay on, have a fixed IP address, and be able to reach the anten
 
 To update later, unzip the new version and run the same script. Users, devices and settings stay.
 
-## 3. Let the phones in, through a VPN
+## 3. Let the phones in from outside
 
-Don't forward FieldLink's ports from the internet. Whoever gets in can change your whole network.
+The antennas only ever talk to the office server. A phone anywhere in the world talks to the server, so it needs a safe way in. Use **one** of these two. Never forward FieldLink's ports from the internet: whoever gets in can change your whole network.
+
+### Way A: Cloudflare Tunnel with Cloudflare Access
+
+Good when you already have a domain on Cloudflare. No VPN app on the phones, and it works behind any internet connection. Two logins protect it: Cloudflare Access (only the email addresses you list), then FieldLink's own.
+
+The examples use `fieldlink.example.co.za`. The extra names `fieldlink-1`, `-2` and `-3` are for the antennas' own web pages, one antenna each at a time. They must be spelled like that.
+
+1. **Access first**, so the address is never open. In Cloudflare Zero Trust, *Access > Applications > Add > Self-hosted*. Add all four hostnames to the one application. Add an *Allow* policy that lists each tech's email address. As login method use *One-time PIN*, because Google refuses to log in inside phone apps. A session of one week saves techs from logging in all day.
+2. **Then the tunnel.** Add these to the tunnel that runs on the FieldLink server, each with *No TLS Verify* on (it stays inside the server):
+
+   | Public hostname | Service |
+   |---|---|
+   | `fieldlink.example.co.za` | `https://127.0.0.1:8450` |
+   | `fieldlink-1.example.co.za` | `https://127.0.0.1:8801` |
+   | `fieldlink-2.example.co.za` | `https://127.0.0.1:8802` |
+   | `fieldlink-3.example.co.za` | `https://127.0.0.1:8803` |
+
+   If it offers *Enforce Access JSON Web Token validation*, switch that on too and pick the FieldLink application. The tunnel then refuses anyone who didn't pass Access.
+3. In `settings.ini`, set `tunnel_webpages = 3` and restart FieldLink. Leave `extra_names` as it is.
+4. Open `https://fieldlink.example.co.za/install` on each phone, also for techs who are mostly in the office. That address works everywhere.
+
+FieldLink refuses visitors who come through Cloudflare without Access in front, and says so. That also rules out the quick `trycloudflare.com` links, which are open to anyone. When a tech leaves, remove their email from Access and switch off their FieldLink user.
+
+### Way B: a VPN
 
 If the office router is a MikroTik on RouterOS 7 with a public IP address, WireGuard is built in. Replace the capital letters:
 
@@ -50,10 +74,11 @@ These rules let phones reach FieldLink and nothing else. If you already have a V
 
 ### Put the app on the phones
 
-With the phone on the office network or VPN, open `https://SERVER-IP:8450/install`. On a PC that page shows a QR code to scan.
+Open the install page: `https://fieldlink.example.co.za/install` with the tunnel, or `https://SERVER-IP:8450/install` on the office network or VPN. On a PC that page shows a QR code to scan. The address you open is the one the app will use.
 
 - **Android:** tap *Download the Android app*, open the file and tap *Install*. The server writes its own address and certificate into the file as it is downloaded, so there is nothing to type and no browser warning. You can also download it once on a PC and send `FieldLink.apk` to your techs, for example over WhatsApp.
-- **iPhone:** in Safari, tap *Add to my iPhone*, then install the profile in Settings and switch on trust for it. Apple doesn't allow a one-tap install outside the App Store. The profile adds the icon and this server's certificate. The key that signed that certificate is thrown away when it is made, so it can't be used to vouch for any other site.
+- **iPhone, with the tunnel:** in Safari, tap Share, *Add to Home Screen*, *Add*.
+- **iPhone, with the server's IP address:** in Safari, tap *Add to my iPhone*, then install the profile in Settings and switch on trust for it. Apple doesn't allow a one-tap install outside the App Store. The profile adds the icon and this server's certificate. The key that signed that certificate is thrown away when it is made, so it can't be used to vouch for any other site.
 
 The app shows the server's own pages, so it updates along with the server. Download it again only if the server is reinstalled or gets a new address or certificate; it then installs over the old one.
 
@@ -154,7 +179,9 @@ It is built to work with a screen reader and a keyboard: status is always given 
 
 | Problem | Look at |
 |---|---|
-| Phone can't open it | VPN on? Can a PC in the office open it? |
+| Phone can't open it | VPN on, if you use one? Can a PC in the office open `https://SERVER-IP:8450`? |
+| "FieldLink is closed on this address" | Cloudflare Access isn't protecting that hostname. See step 3, way A |
+| An antenna's web page shows a Cloudflare error | Its hostname (`fieldlink-1` and so on) is missing from the tunnel or from the Access application |
 | "No answer on API port" | `/ip service print` on the router: is `api` on, and is the server's IP allowed? |
 | "Identity key has changed" | Normal after a reset or swap: *Edit device > Ports and security > Accept a new identity key* |
 | Web page doesn't open | Allow ports 8801-8810 through the VPN and the server's firewall |

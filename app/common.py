@@ -30,6 +30,8 @@ class Settings:
     check_every: int = 60
     nightly_backup_hour: int | None = 2
     login_hours: int = 12
+    tunnel_webpages: int = 0
+    tunnel_needs_access: bool = True
     data: Path = ROOT / "data"
     demo: bool = False
 
@@ -52,6 +54,8 @@ class Settings:
         s.check_every = max(15, int(g("check_every") or 60))
         hour = g("nightly_backup_hour")
         s.nightly_backup_hour = int(hour) % 24 if hour else None
+        s.tunnel_webpages = max(0, min(len(s.webpage_ports), int(g("tunnel_webpages") or 0)))
+        s.tunnel_needs_access = (g("tunnel_needs_access") or "yes").lower() not in ("no", "false", "0", "off")
         s.login_hours = max(1, int(g("login_hours") or 12))
         return s
 

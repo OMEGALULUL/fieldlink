@@ -6,16 +6,17 @@ from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding
 
 from .tls import local_addresses
+from .visitor import through_proxy
 
 HERE = Path(__file__).parent
 APK = HERE / "fieldlink.apk"
 ENTRY, PADDING, MAGIC = 0x464C4E4B, 0x42726577, b"APK Sig Block 42"
 
 
-def fingerprint(s) -> str:
+def fingerprint(s, req=None) -> str:
     """The server certificate the Android app should trust. Empty when a real certificate or a tunnel does that job."""
     p = s.data / "server.crt"
-    if not s.https or s.cert_file or not p.exists():
+    if not s.https or s.cert_file or not p.exists() or (req is not None and through_proxy(req)):
         return ""
     return hashlib.sha256(x509.load_pem_x509_certificate(p.read_bytes()).public_bytes(Encoding.DER)).hexdigest()
 
@@ -60,7 +61,7 @@ def apk_for(address: str, pin: str) -> bytes:
     return apk[:start] + whole + pairs + whole + MAGIC + apk[directory:end] + bytes(tail)
 
 
-def iphone_profile(s, address: str) -> bytes:
+def iphone_profile(s, address: str, req=None) -> bytes:
     """An icon on the home screen and, with it, trust in this server's own certificate."""
     make = lambda kind: str(uuid.uuid5(uuid.NAMESPACE_URL, f"fieldlink/{kind}/{address}")).upper()
     parts = [{
@@ -68,7 +69,7 @@ def iphone_profile(s, address: str) -> bytes:
         "PayloadDisplayName": "FieldLink icon", "Label": "FieldLink", "URL": address + "/", "Icon": (HERE / "static/icon-180.png").read_bytes(),
         "FullScreen": True, "IsRemovable": True, "Precomposed": True}]
     ca = s.data / "ca.crt"
-    if fingerprint(s) and ca.exists():
+    if fingerprint(s, req) and ca.exists():
         parts.append({
             "PayloadType": "com.apple.security.root", "PayloadVersion": 1, "PayloadIdentifier": "app.fieldlink.office.certificate", "PayloadUUID": make("certificate"),
             "PayloadDisplayName": "FieldLink office server", "PayloadCertificateFileName": "fieldlink-ca.crt",

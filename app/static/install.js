@@ -8,6 +8,7 @@
   $("server").textContent = i.address ? `From your office server at ${i.address}` : "";
   $("address").textContent = i.address ? `${i.address}/install` : location.href;
   $("qr").src = "/install-qr.svg";
+  $("reach").hidden = !!i.outside;
   if (i.code) $("code").textContent = i.code; else $("codebox").hidden = true;
   if (!i.certificate) { $("byprofile").hidden = true; $("sharetitle").hidden = true; } else $("byshare").hidden = true; // Safari alone can't trust the server's own certificate
   $("cert").hidden = !i.certificate;

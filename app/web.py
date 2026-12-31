@@ -4,7 +4,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import VERSION, install
+from . import VERSION, install, visitor
 from .common import DeviceError, DeviceTimeout, check_password, hash_password, hide_secrets, is_public, token_hash
 from .webpage import COOKIE, WebPages
 
@@ -28,6 +28,8 @@ def allow(role):
 @web.middleware
 async def gate(req, handler):
     sv = req.app["sv"]
+    if visitor.unprotected(req, sv.s):
+        return web.json_response({"error": visitor.UNPROTECTED}, status=403) if req.path.startswith("/api/") else web.Response(status=403, text=visitor.UNPROTECTED)
     req["user"], tok = None, req.cookies.get(COOKIE)
     if tok:
         req["session"] = token_hash(tok)
@@ -56,7 +58,7 @@ async def gate(req, handler):
         res = fail("Something in that request was missing or not valid.")
     if not res.prepared:
         res.headers.update({"X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Content-Security-Policy": CSP})
-        res.headers.setdefault("Cache-Control", "no-store" if req.path.startswith("/api/") else "no-cache")
+        res.headers.setdefault("Cache-Control", "no-store" if req.path.startswith("/api/") else "no-cache, no-transform")
     return res
 
 
@@ -120,7 +122,7 @@ MISSES = {}
 
 
 def throttle(req, name):
-    key = (req.remote, name.lower())
+    key = (visitor.address(req), name.lower())
     MISSES[key] = [t for t in MISSES.get(key, []) if t > time.time() - 300]
     if len(MISSES[key]) >= 6:
         raise DeviceError("Too many tries. Wait five minutes, then try again.")
@@ -129,7 +131,7 @@ def throttle(req, name):
 
 
 def missed(req, name):
-    MISSES.setdefault((req.remote, name.lower()), []).append(time.time())
+    MISSES.setdefault((visitor.address(req), name.lower()), []).append(time.time())
 
 
 DUMMY = hash_password("no such user")
@@ -145,9 +147,9 @@ async def login(req):
     ok = await asyncio.to_thread(check_password, str(b["password"]), u["password"] if u else DUMMY)
     if not (u and ok and u["active"]):
         missed(req, name)
-        sv.db.audit(name[:40], "Login failed", detail=f"from {req.remote}")
+        sv.db.audit(name[:40], "Login failed", detail=f"from {visitor.address(req)}")
         return fail("That username and password don't match.", 403)
-    sv.db.audit(u["username"], "Logged in", detail=f"from {req.remote}")
+    sv.db.audit(u["username"], "Logged in", detail=f"from {visitor.address(req)}")
     return start_session(req, u)
 
 
@@ -521,10 +523,16 @@ async def webpage(req):
     sv, dev = req.app["sv"], req.app["sv"].device(dev_id(req))
     if sv.s.demo:
         return fail("Demo devices don't have a web page of their own. Real ones open here.")
+    ports, outside = sv.s.webpage_ports, visitor.through_proxy(req)
+    if outside:  # a tunnel carries one port per hostname, so each page needs a hostname of its own
+        ports = ports[:sv.s.tunnel_webpages]
+        if not ports:
+            raise DeviceError("Devices' own web pages aren't set up for the tunnel yet. An admin can add them: see step 3 of the README. Everything else works here.")
     dev, _ = await sv.connect(dev["id"])
-    port = await req.app["pages"].lend(dev, req["session"])
+    port = await req.app["pages"].lend(dev, req["session"], ports)
     sv.db.audit(who(req), "Opened the device's web page", dev)
-    return web.json_response({"port": port, "ticket": req.app["pages"].ticket(port)})
+    first, dot, rest = req.host.partition(".")
+    return web.json_response({"port": port, "ticket": req.app["pages"].ticket(port), "url": f"https://{first}-{ports.index(port) + 1}{dot}{rest}/" if outside else None})
 
 
 @routes.post("/api/devices/{id}/reveal")
@@ -590,8 +598,8 @@ async def install_page(req):
 @routes.get("/api/install")
 @allow("anyone")
 async def install_info(req):
-    pin = install.fingerprint(req.app["sv"].s)
-    return web.json_response({"address": install.server_address(req), "certificate": bool(pin), "code": " ".join(re.findall("....", pin[:32]))})
+    pin = install.fingerprint(req.app["sv"].s, req)
+    return web.json_response({"address": install.server_address(req), "outside": visitor.through_proxy(req), "certificate": bool(pin), "code": " ".join(re.findall("....", pin[:32]))})
 
 
 @routes.get("/install-qr.svg")
@@ -601,14 +609,14 @@ async def install_qr(req):
 
 @routes.get("/fieldlink.apk")
 async def android_app(req):
-    body = install.apk_for(install.server_address(req), install.fingerprint(req.app["sv"].s))
+    body = install.apk_for(install.server_address(req), install.fingerprint(req.app["sv"].s, req))
     return web.Response(body=body, content_type="application/vnd.android.package-archive",
                         headers={"Content-Disposition": 'attachment; filename="FieldLink.apk"', "Cache-Control": "no-store"})
 
 
 @routes.get("/fieldlink.mobileconfig")
 async def iphone_profile(req):
-    return web.Response(body=install.iphone_profile(req.app["sv"].s, install.server_address(req)), content_type="application/x-apple-aspen-config",
+    return web.Response(body=install.iphone_profile(req.app["sv"].s, install.server_address(req), req), content_type="application/x-apple-aspen-config",
                         headers={"Content-Disposition": 'attachment; filename="FieldLink.mobileconfig"', "Cache-Control": "no-store"})
 
 
