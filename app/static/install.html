@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Put FieldLink on your phone</title>
+<meta name="theme-color" content="#0a2538">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="FieldLink">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/icon-180.png">
+<script src="/static/display.js"></script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top"><div class="row"><div><h1>Put FieldLink on your phone</h1><p id="server"></p></div></div></header>
+<main class="page install">
+  <noscript>This page needs JavaScript switched on.</noscript>
+
+  <section id="inside" class="panel" hidden><h2>It's already here</h2><p>You're using the installed FieldLink.</p><div class="btns"><a class="btn main" href="/">Open FieldLink</a></div></section>
+
+  <section id="computer" class="panel" hidden>
+    <h2>Scan this with the phone</h2>
+    <p>The phone must be on the office network or its VPN.</p>
+    <img id="qr" alt="QR code that opens this page on a phone">
+    <p>Or type this on the phone: <b id="address"></b></p>
+  </section>
+
+  <section id="android" class="panel" hidden>
+    <h2>Android</h2>
+    <a class="btn main wide" href="/fieldlink.apk" download="FieldLink.apk">Download the Android app</a>
+    <ol>
+      <li>Open <b>FieldLink.apk</b> when it has downloaded.</li>
+      <li>The first time, Android asks if your browser may install apps. Allow it, then go back.</li>
+      <li>Tap <b>Install</b>, then <b>Open</b>. It already knows this server.</li>
+    </ol>
+    <details><summary>If Android warns you</summary>
+      <p>Android warns about every app that doesn't come from the Play Store. If Play Protect stops it, tap <b>More details</b>, then <b>Install anyway</b>. Only do this for the file from this page or straight from your office.</p>
+      <p id="codebox">If the app ever asks you to compare a code, it must be:<br><b id="code" class="code"></b></p>
+    </details>
+  </section>
+
+  <section id="iphone" class="panel" hidden>
+    <h2>iPhone and iPad</h2>
+    <p id="safari" class="err" hidden>Open this page in Safari first. Other iPhone browsers can't do this.</p>
+    <div id="byprofile">
+      <a class="btn main wide" href="/fieldlink.mobileconfig">Add to my iPhone</a>
+      <ol>
+        <li>Tap <b>Allow</b>, then close the message.</li>
+        <li>Open <b>Settings</b>. Tap <b>Profile Downloaded</b> near the top, then <b>Install</b>.</li>
+        <li>Still in Settings, go to <b>General</b>, <b>About</b>, <b>Certificate Trust Settings</b>, and switch on <b>FieldLink office server</b>.</li>
+      </ol>
+      <p class="soft">The icon is then on your home screen. The profile says "Not Signed" because it comes from your own office, not from a company Apple knows. To undo it all, remove the FieldLink profile in Settings.</p>
+    </div>
+    <div id="byshare">
+      <h3 id="sharetitle">Add it from Safari</h3>
+      <ol>
+        <li>Open <a href="/">FieldLink</a> in Safari.</li>
+        <li>Tap the Share button <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="a square with an arrow pointing up"><path d="M12 15V3M8 7l4-4 4 4M7 11H5v10h14V11h-2"/></svg></li>
+        <li>Tap <b>Add to Home Screen</b>, then <b>Add</b>.</li>
+      </ol>
+    </div>
+  </section>
+
+  <button id="others" class="btn wide" hidden>Show the other kinds of phone</button>
+
+  <details id="cert" hidden><summary>Only remove the browser warning</summary>
+    <p>To keep using FieldLink in a normal browser without the warning, download this server's certificate and trust it once.</p>
+    <p><b>Android:</b> Settings, Security, Encryption and credentials, Install a certificate, CA certificate.</p>
+    <p><b>Windows:</b> open the file, Install Certificate, and choose Trusted Root Certification Authorities.</p>
+    <p><a href="/ca.crt" download="fieldlink-ca.crt">Download the certificate</a></p>
+  </details>
+</main>
+<script src="/static/install.js"></script>
+</body>
+</html>

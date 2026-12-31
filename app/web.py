@@ -4,7 +4,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import VERSION
+from . import VERSION, install
 from .common import DeviceError, DeviceTimeout, check_password, hash_password, hide_secrets, is_public, token_hash
 from .webpage import COOKIE, WebPages
 
@@ -524,7 +524,7 @@ async def webpage(req):
     dev, _ = await sv.connect(dev["id"])
     port = await req.app["pages"].lend(dev, req["session"])
     sv.db.audit(who(req), "Opened the device's web page", dev)
-    return web.json_response({"port": port})
+    return web.json_response({"port": port, "ticket": req.app["pages"].ticket(port)})
 
 
 @routes.post("/api/devices/{id}/reveal")
@@ -553,6 +553,19 @@ async def one_backup(req):
     return web.json_response({"at": b["at"], "text": sv.vault.unlock(b["body"]), "name": dev["name"], "kind": dev["kind"]})
 
 
+@routes.get("/api/backups/{id}/file")
+@allow("tech")
+async def backup_file(req):
+    """The same backup as a download, which works in every browser and in the phone apps."""
+    sv, b = req.app["sv"], req.app["sv"].db.one("SELECT * FROM backups WHERE id=?", dev_id(req))
+    if not b:
+        return fail("That backup is gone.", 404)
+    dev = sv.device(b["device_id"])
+    name = f"{re.sub(r'[^A-Za-z0-9_-]+', '_', dev['name'])}-{time.strftime('%Y-%m-%d', time.localtime(b['at']))}.{'cfg' if dev['kind'] == 'airos' else 'rsc'}"
+    sv.db.audit(who(req), "Downloaded a backup", dev)
+    return web.Response(body=sv.vault.unlock(b["body"]).encode(), content_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 @routes.get("/api/log")
 @allow("tech")
 async def log(req):
@@ -567,6 +580,36 @@ async def log(req):
 @routes.get("/")
 async def index(req):
     return web.FileResponse(STATIC / "index.html")
+
+
+@routes.get("/install")
+async def install_page(req):
+    return web.FileResponse(STATIC / "install.html")
+
+
+@routes.get("/api/install")
+@allow("anyone")
+async def install_info(req):
+    pin = install.fingerprint(req.app["sv"].s)
+    return web.json_response({"address": install.server_address(req), "certificate": bool(pin), "code": " ".join(re.findall("....", pin[:32]))})
+
+
+@routes.get("/install-qr.svg")
+async def install_qr(req):
+    return web.Response(body=install.qr(install.server_address(req) + "/install"), content_type="image/svg+xml")
+
+
+@routes.get("/fieldlink.apk")
+async def android_app(req):
+    body = install.apk_for(install.server_address(req), install.fingerprint(req.app["sv"].s))
+    return web.Response(body=body, content_type="application/vnd.android.package-archive",
+                        headers={"Content-Disposition": 'attachment; filename="FieldLink.apk"', "Cache-Control": "no-store"})
+
+
+@routes.get("/fieldlink.mobileconfig")
+async def iphone_profile(req):
+    return web.Response(body=install.iphone_profile(req.app["sv"].s, install.server_address(req)), content_type="application/x-apple-aspen-config",
+                        headers={"Content-Disposition": 'attachment; filename="FieldLink.mobileconfig"', "Cache-Control": "no-store"})
 
 
 @routes.get("/sw.js")

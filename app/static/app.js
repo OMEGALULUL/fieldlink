@@ -165,8 +165,9 @@ function doorForm(fields, label, submit) {
   return h("form", { onsubmit: async e => {
     e.preventDefault(); err.textContent = "";
     try { await busy(btn, "Checking", () => submit(e.target.elements)); await boot(); } catch (x) { err.textContent = x.message; }
-  } }, fields, err, btn);
+  } }, fields, err, btn, !installed && h("p", { class: "more" }, h("a", { href: "/install" }, "Put FieldLink on this phone")));
 }
+const installed = /FieldLinkApp/.test(navigator.userAgent) || navigator.standalone || matchMedia("(display-mode: standalone)").matches;
 const showLogin = () => door("FieldLink", "Your antennas and routers, from wherever you're standing.", doorForm([
   S.demo && h("p", { class: "soft" }, "Demo: log in as demo with the password demo-password."),
   field("Username", text("username", "", { autocomplete: "username", required: true })),
@@ -343,9 +344,9 @@ function tabTrouble(page, d) {
 async function openPage(e, d) {
   const w = window.open("", "_blank"); // opened now, or phones block it as a pop-up
   try {
-    const { port } = await busy(e.currentTarget, "Opening", () => api(`devices/${d.id}/webpage`, {}));
+    const { port, ticket } = await busy(e.currentTarget, "Opening", () => api(`devices/${d.id}/webpage`, {}));
     const url = `${location.protocol}//${location.hostname}:${port}/`;
-    if (w) w.location = url;
+    if (w) w.location = `${url}?fieldlink_ticket=${ticket}`;
     const login = h("div");
     sheet("The device's own page", [h("p", { style: "margin-top:8px" }, "It opened in a new tab. Changes made there don't have auto-undo."), h("p", { style: "margin-top:8px" }, h("a", { href: url, target: "_blank", rel: "noopener" }, "Open it again")), login], {
       extra: h("button", { class: "btn", type: "button", onclick: async ev => { ev.target.remove(); const c = await api(`devices/${d.id}/reveal`, {}); login.replaceChildren(h("div", { style: "margin-top:12px" }, facts([["Username", c.username], ["Password", c.password]]))); } }, "Show its login"),
@@ -364,8 +365,9 @@ function aim(d) {
     gain.gain.value = 0; osc.connect(gain).connect(ctx.destination); osc.start(); sound = { ctx, osc, gain }; beep.textContent = "Turn sound off";
   } }, "Turn sound on");
   const speak = () => say(who.textContent + (num.textContent === "…" || num.textContent === "–" ? "" : `, ${num.textContent} dBm. ${bestEl.textContent}`));
-  const el = h("dialog", { class: "aim", "aria-labelledby": "aiming", onclose: () => { stop(); sound?.ctx.close(); lock?.release().catch(() => {}); clearInterval(talk); el.remove(); host(); } }, h("div", {}, h("div", {}, h("h2", { id: "aiming" }, `Aim ${d.name}`), choose), h("div", { class: "body" }, tower, h("div", { class: "read" }, num, who, more, bestEl, graph)),
+  const el = h("dialog", { class: "aim", "aria-labelledby": "aiming", onclose: () => { stop(); sound?.ctx.close(); lock?.release().catch(() => {}); clearInterval(talk); document.title = was; el.remove(); host(); } }, h("div", {}, h("div", {}, h("h2", { id: "aiming" }, `Aim ${d.name}`), choose), h("div", { class: "body" }, tower, h("div", { class: "read" }, num, who, more, bestEl, graph)),
     h("div", { class: "btns", style: "margin:0" }, beep, h("button", { class: "btn", onclick: () => { best = null; trail = []; bestEl.textContent = ""; } }, "Reset best"), h("button", { class: "btn main", onclick: () => el.close() }, "Done"))));
+  const was = document.title; document.title = `Aim ${d.name}`; // the Android app keeps the screen on for this title
   document.body.append(el); el.showModal();
   const talk = setInterval(speak, 6000); // often enough to steer by, slow enough to listen to
   navigator.wakeLock?.request("screen").then(l => lock = l).catch(() => {});
@@ -529,8 +531,7 @@ async function tabBackups(page, d) {
   }
   async function open(b) {
     let x; try { x = await api(`backups/${b.id}`); } catch (e) { return oops(e); }
-    const save = () => { const a = h("a", { href: URL.createObjectURL(new Blob([x.text])), download: `${x.name.replace(/[^\w-]+/g, "_")}-${new Date(b.at * 1000).toISOString().slice(0, 10)}.${x.kind === "airos" ? "cfg" : "rsc"}` }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); };
-    const s = sheet(when(b.at), [h("p", { class: "soft" }, "Contains passwords. Look after the file if you download it."), h("pre", { class: "term code small", style: "margin-top:12px" }, x.text)], { extra: [h("button", { class: "btn", type: "button", onclick: save }, "Download"),
+    const s = sheet(when(b.at), [h("p", { class: "soft" }, "Contains passwords. Look after the file if you download it."), h("pre", { class: "term code small", style: "margin-top:12px" }, x.text)], { extra: [h("a", { class: "btn", href: `/api/backups/${b.id}/file`, download: true }, "Download"),
       x.kind === "airos" && h("button", { class: "btn main", type: "button", onclick: async () => { s.close(); try { const c = await api(`devices/${d.id}/config`); fullConfig(d, x.text, async body => { const r = await api(`devices/${d.id}/config`, { base: c.digest, ...body }); afterChange(r); await refresh(); }, "Restore this backup"); } catch (e) { oops(e); } } }, "Restore")] });
   }
   await draw();
@@ -562,10 +563,9 @@ function viewMore() {
   frame({ title: "More", nav: "More" },
     can("admin") && [h("div", { class: "group" }, h("h2", {}, "Devices")), h("ul", { class: "list" }, row("Saved device logins", "The usernames and passwords your antennas use", "#/more/logins"), row("Add a device", "", () => editDevice()), row("Scan a range", "Find MikroTik and Ubiquiti devices by IP", scanSheet), row("Import a list", "Paste from Excel or a CSV file", importSheet)),
       h("div", { class: "group" }, h("h2", {}, "People")), h("ul", { class: "list" }, row("Users", "Who can log in and what they may do", "#/more/users"))],
-    h("div", { class: "group" }, h("h2", {}, "This phone")), h("ul", { class: "list" }, row("Text size, colours and contrast", "Larger text, dark mode, or high contrast for bright sun", "#/more/display")),
+    h("div", { class: "group" }, h("h2", {}, "This phone")), h("ul", { class: "list" }, !installed && row("Put FieldLink on a phone", "Android app, or an icon on the iPhone home screen", "/install"), row("Text size, colours and contrast", "Larger text, dark mode, or high contrast for bright sun", "#/more/display")),
     h("div", { class: "group" }, h("h2", {}, S.user.username)), h("ul", { class: "list" },
       row("Change my password", "", () => sheet("Change my password", [field("Current password", text("old", "", { type: "password", autocomplete: "current-password", required: true })), field("New password", text("new", "", { type: "password", autocomplete: "new-password", required: true }), "At least 10 characters.")], { label: "Change", submit: async f => { await api("password", { old: f.old.value, new: f.new.value }); toast("Password changed."); } })),
-      S.certificate && row("Remove the browser warning", "Install this server's certificate on your phone", () => sheet("Remove the browser warning", [h("p", { style: "margin-top:8px" }, "Download the certificate, then trust it once on this phone."), h("p", { style: "margin-top:10px" }, h("b", {}, "iPhone: "), "Settings, General, VPN & Device Management, install it. Then General, About, Certificate Trust Settings, and switch it on."), h("p", { style: "margin-top:10px" }, h("b", {}, "Android: "), "Settings, Security, Encryption and credentials, Install a certificate, CA certificate."), h("p", { class: "soft", style: "margin-top:10px" }, "Menu names differ a little between phones.")], { extra: h("a", { class: "btn main", href: "/ca.crt", download: "fieldlink-ca.crt" }, "Download certificate") })),
       row("Log out", "", async () => { await api("logout", {}).catch(() => {}); S.user = null; boot(); })),
     h("p", { class: "soft small", style: "margin-top:20px" }, `FieldLink ${S.version}${S.demo ? ", demo" : ""}`));
 }

@@ -1,5 +1,11 @@
 # Changes
 
+## 1.4.0
+- Android app: download it from the server's /install page. It already knows your server, with nothing to type.
+- iPhone: one profile adds the icon and trusts the server's certificate.
+- The install page shows a QR code on a PC.
+- Backups download properly on phones, and a device's own web page opens from the iPhone home screen app.
+
 ## 1.3.0
 - Easier to read and use: stronger contrast, larger text, bigger buttons, and status always in words as well as colour.
 - Choose text size, light or dark, and high contrast under More.

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="mast">#050E16</color>
+    <color name="back">#091620</color>
+    <color name="ink">#F1F7FA</color>
+    <color name="soft">#B9CBD6</color>
+    <color name="act">#93CFFB</color>
+    <color name="on_act">#04182A</color>
+    <style name="App" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/back</item>
+        <item name="android:statusBarColor">@color/mast</item>
+        <item name="android:navigationBarColor">@color/mast</item>
+        <item name="android:colorAccent">@color/act</item>
+    </style>
+</resources>

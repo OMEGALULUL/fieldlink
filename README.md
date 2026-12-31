@@ -48,7 +48,14 @@ In the WireGuard app on each phone: address `10.10.0.2/32` (a different one per 
 
 These rules let phones reach FieldLink and nothing else. If you already have a VPN, allow TCP 8450 and 8801-8810 to the server. No public IP? A VPN that doesn't need one, such as Tailscale or ZeroTier, works too.
 
-On the phone, open `https://SERVER-IP:8450` and use *Add to Home Screen*. *More > Remove the browser warning* installs the certificate.
+### Put the app on the phones
+
+With the phone on the office network or VPN, open `https://SERVER-IP:8450/install`. On a PC that page shows a QR code to scan.
+
+- **Android:** tap *Download the Android app*, open the file and tap *Install*. The server writes its own address and certificate into the file as it is downloaded, so there is nothing to type and no browser warning. You can also download it once on a PC and send `FieldLink.apk` to your techs, for example over WhatsApp.
+- **iPhone:** in Safari, tap *Add to my iPhone*, then install the profile in Settings and switch on trust for it. Apple doesn't allow a one-tap install outside the App Store. The profile adds the icon and this server's certificate. The key that signed that certificate is thrown away when it is made, so it can't be used to vouch for any other site.
+
+The app shows the server's own pages, so it updates along with the server. Download it again only if the server is reinstalled or gets a new address or certificate; it then installs over the old one.
 
 ## 4. Prepare the devices
 
@@ -143,7 +150,7 @@ It is built to work with a screen reader and a keyboard: status is always given 
 - Device settings are backed up nightly (last 30 different versions). MikroTik backups are text exports: use them to look things up or import by hand. Ubiquiti ones can be restored in the app.
 - Forgot the admin password: stop FieldLink, then `python run.py --reset-password NAME` from the `.venv`.
 - Ports, countdown and other choices are in `settings.ini`.
-- If the server's IP address changes, put the new one in `extra_names` and restart. Phones must then install the new certificate.
+- If the server's IP address changes, put the new one in `extra_names` and restart. Then install the phone app again from the new address.
 
 | Problem | Look at |
 |---|---|
@@ -164,3 +171,5 @@ It is built to work with a screen reader and a keyboard: status is always given 
 For a release, raise the number in `app/__init__.py`, add a line to `CHANGELOG.md`, and tag it: `git tag -a v1.2.0 -m "What's new"`, then `git push --tags`.
 
 Keep the repository private, and never add the `data` folder: it holds the antenna passwords. `.gitignore` already leaves it out.
+
+The Android app is in `android/`, already built as `app/fieldlink.apk`. It rarely needs rebuilding. When it does, `android/build.sh` explains how. It needs the signing key `fieldlink-android-signing-key.jks`, which is **not** in this repository. Keep that file safe and private: without it, phones must uninstall the app before they can take a new build, and anyone who has it can make an update your phones will accept.

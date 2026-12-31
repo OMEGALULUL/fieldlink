@@ -61,6 +61,7 @@ def main():
     print("\n  FieldLink is running. Open one of these on a phone or PC on this network:\n")
     for ip in [i for i in local_addresses() if not i.startswith("127.")] or [socket.gethostname()]:
         print(f"      {way}://{ip}:{s.port}")
+    print("\n  To put it on a phone, open the same address with /install at the end.")
     if a.demo:
         print("\n  DEMO: pretend antennas. Log in as demo / demo-password. Everything is forgotten when you stop it.")
     elif not db.one("SELECT 1 FROM users"):

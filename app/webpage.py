@@ -1,5 +1,5 @@
 """Shows a device's own web page (airOS or WebFig) on a phone, by lending it one of the server's ports."""
-import asyncio, re, ssl, time
+import asyncio, re, secrets, ssl, time
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -10,6 +10,7 @@ from .common import DeviceError, is_public, token_hash
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length"}
 COOKIE = "fieldlink"
 IDLE = 30 * 60
+TICKET = "fieldlink_ticket"
 
 
 def _device_tls():
@@ -44,7 +45,8 @@ class WebPages:
         if not (mine or free):
             raise DeviceError("Every web page slot is in use. Wait for a colleague to finish, or add ports to webpage_ports in settings.ini.")
         port = (mine or free)[0]
-        self.leases[port] = {"device": dev["id"], "session": session, "base": base, "used": now, "secret": self.must_encrypt(dev)}
+        self.leases[port] = {"device": dev["id"], "session": session, "base": base, "used": now, "secret": self.must_encrypt(dev), "tickets": {},
+                             "pass": self.leases[port]["pass"] if mine else secrets.token_urlsafe(24)}
         if port not in self.runners:
             app = web.Application(client_max_size=64 * 2**20)
 
@@ -61,6 +63,11 @@ class WebPages:
                 raise DeviceError(f"Port {port} on the server is used by another program. Change webpage_ports in settings.ini.")
             self.runners[port] = runner
         return port
+
+    def ticket(self, port) -> str:
+        t, held = secrets.token_urlsafe(24), self.leases[port]["tickets"]
+        held[t] = time.time() + 60
+        return t
 
     async def _find(self, dev) -> str:
         host = f"[{dev['host']}]" if ":" in dev["host"] else dev["host"]
@@ -87,9 +94,14 @@ class WebPages:
             del self.leases[p]
 
     async def handle(self, req: web.Request, port):
-        lease, tok = self.leases.get(port), req.cookies.get(COOKIE)
-        ok = lease and tok and lease["session"] == token_hash(tok) and self.sv.db.one(
-            "SELECT 1 FROM sessions WHERE token=? AND expires>?", lease["session"], time.time())
+        lease, tok, pass_name = self.leases.get(port), req.cookies.get(COOKIE), f"flpass{port}"
+        live = lease and self.sv.db.one("SELECT 1 FROM sessions WHERE token=? AND expires>?", lease["session"], time.time())
+        if live and (t := req.query.get(TICKET)):  # good once, for a minute, then swapped for a cookie
+            if lease["tickets"].pop(t, 0) > time.time():
+                res = web.Response(status=302, headers={"Location": "/", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+                res.set_cookie(pass_name, lease["pass"], httponly=True, samesite="Strict", secure=req.secure, path="/")
+                return res
+        ok = live and ((tok and lease["session"] == token_hash(tok)) or secrets.compare_digest(req.cookies.get(pass_name, "").encode(), lease["pass"].encode()))
         if not ok or time.time() - lease["used"] > IDLE:
             return web.Response(status=403, text="This page has expired. Go back to FieldLink and open it again.")
         lease["used"], base = time.time(), lease["base"]
@@ -98,7 +110,7 @@ class WebPages:
         cookies = []
         for part in "; ".join(req.headers.getall("Cookie", [])).split(";"):
             name, eq, val = part.strip().partition("=")
-            if not eq or name == COOKIE or (re.match(r"fl\d+_", name) and not name.startswith(prefix)):
+            if not eq or name == COOKIE or name.startswith("flpass") or (re.match(r"fl\d+_", name) and not name.startswith(prefix)):
                 continue  # never hand our login, or another antenna's, to this one
             cookies.append(f"{name.removeprefix(prefix)}={val}")
         if cookies:

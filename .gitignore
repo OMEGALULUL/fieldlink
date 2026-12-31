@@ -5,6 +5,8 @@ data/
 *.key
 *.crt
 *.pem
+*.jks
+*.keystore
 
 .venv/
 __pycache__/
