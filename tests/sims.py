@@ -93,7 +93,7 @@ class AirBox:
 
         async def run(proc):
             cmd = proc.command
-            for d in ("/tmp/", "/usr/etc/", "/etc/"):
+            for d in ("/tmp/", "/usr/etc/", "/etc/", *(d for d in ("/proc/", "/sys/", "/var/log/") if (box.root / d.strip("/")).exists())):
                 cmd = cmd.replace(" " + d, f" {box.root}{d}")
             cmd = cmd.replace("=/tmp/", f"={box.root}/tmp/")
             env = {"PATH": f"{box.root}/bin:{os.environ['PATH']}"}

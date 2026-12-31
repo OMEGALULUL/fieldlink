@@ -77,6 +77,7 @@ textarea.in{min-height:130px;resize:vertical}
 .dot{width:14px;height:14px;border-radius:50%;background:var(--good);flex:none}
 .dot.down{background:none;border:3.5px solid var(--bad);border-radius:2px;transform:rotate(45deg)}
 .dot.unknown{background:var(--line)}
+.dot.warn{background:var(--fair);border-radius:0;clip-path:polygon(50% 0,100% 100%,0 100%);width:16px}
 .panel{background:var(--sheet);border:1px solid var(--line);border-radius:5px;padding:14px 16px;margin-bottom:14px}
 .empty{padding:34px 20px;text-align:center;background:var(--sheet);border:1px dashed var(--soft);border-radius:5px}
 .empty p{margin:6px auto 0;max-width:36ch;color:var(--soft)}
@@ -119,6 +120,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
 .term .cmd{color:var(--hazard)}
 .quick{display:flex;gap:8px;overflow-x:auto;margin:12px -16px;padding:0 16px;scrollbar-width:none}
 .quick button{flex:none;min-height:44px;padding:8px 14px;border:1.5px solid var(--line);border-radius:5px;background:var(--sheet)}
+.quick button[aria-pressed=true]{background:var(--ink);color:var(--steel);border-color:var(--ink)}
 .cmdline{display:flex;gap:8px}
 .cmdline .in{flex:1;min-width:0}
 

@@ -89,7 +89,7 @@ For the rest, in *More*: save your device logins, then *Scan a range*, *Add a de
 | Role | Can do |
 |---|---|
 | Viewer | See status and signal |
-| Tech | Connect to any address, change settings, console, restart, backups, see device logins |
+| Tech | Connect to any address, change settings, troubleshoot and restart ports, console, restart, backups, see device logins |
 | Admin | All of that, plus devices, logins and users |
 
 ## 6. Auto-undo, and the bench test
@@ -112,7 +112,26 @@ Do this on one spare MikroTik and one spare Ubiquiti of each firmware you run:
 
 Only then use it on live sites, starting with the easy ones to reach.
 
-## 7. Looking after it
+## 7. Troubleshooting a site
+
+Open a device and tap **Troubleshoot**. At the top it says what stands out, in plain words, and what to check. Below that:
+
+| Shows | Can do |
+|---|---|
+| Uptime, power loss, voltage and temperature, and when the office lost contact | |
+| Every port: up or down, speed, drops, damaged packets, last time it went down | MikroTik: restart a port, test the cable on a port without a link |
+| PPPoE and other PPP links, and which PPP clients keep dropping | MikroTik: reconnect, or disconnect one client so it logs in again |
+| The device's own log, cut down to drops: ethernet, PPP, wireless, power | |
+| | Ping the gateway, the internet or any address from the device |
+
+Counts update every few seconds, so move a cable and watch for the yellow *+1*. When a device is down, the tab says for how long and whether its neighbours at the same site are down too.
+
+Good to know:
+- A device forgets its log when it restarts. FieldLink's own record of lost contact (checked every minute, kept 60 days) doesn't.
+- Restarting a port or PPPoE turns it off for about 8 seconds. The router plans the switch back on first, so it returns even if that cuts you off.
+- On Ubiquiti, switch on *System Log* under *Services*, or there will be few events to show. How much it reports differs by firmware.
+
+## 8. Looking after it
 
 - **Back up the `data` folder**, including `secret.key`. Without that file the saved passwords can't be read. With it, they can, so keep the copy somewhere safe.
 - Device settings are backed up nightly (last 30 different versions). MikroTik backups are text exports: use them to look things up or import by hand. Ubiquiti ones can be restored in the app.
@@ -127,7 +146,7 @@ Only then use it on live sites, starting with the easy ones to reach.
 | "Identity key has changed" | Normal after a reset or swap: *Edit device > Ports and security > Accept a new identity key* |
 | Web page doesn't open | Allow ports 8801-8810 through the VPN and the server's firewall |
 
-## 8. Changing FieldLink
+## 9. Changing FieldLink
 
     git pull                                 get the latest
     python -m pytest tests                   check nothing broke (needs: pip install pytest)

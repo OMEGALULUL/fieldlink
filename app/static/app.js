@@ -177,13 +177,13 @@ async function viewDevice(id, tab, query) {
   if (!d) { await loadDevices(); d = devices.find(x => x.id === id); }
   if (!d) { location.hash = "/"; return; }
   const mk = d.kind === "mikrotik", base = `#/d/${id}/`;
-  const tabs = [["Status", "status"], can("tech") || mk ? ["Settings", "settings"] : null, can("tech") && ["Console", "console"], can("tech") && ["Backups", "backups"], can("tech") && ["Log", "log"]].filter(Boolean);
+  const tabs = [["Status", "status"], ["Troubleshoot", "trouble"], can("tech") || mk ? ["Settings", "settings"] : null, can("tech") && ["Console", "console"], can("tech") && ["Backups", "backups"], can("tech") && ["Log", "log"]].filter(Boolean);
   const page = frame({ title: d.name, sub: [d.address + (d.via === "public" ? " (public address)" : ""), d.site].filter(Boolean).join(", "), back: tab === "settings" && query.get("path") ? base + "settings" : "/", nav: "Devices", wait: waitBar(d),
     tabs: tabs.map(([l, t]) => [l, base + t, t === tab]) });
   // Keep the waiting bar honest while someone else, or the device itself, acts.
   const sig = x => (x?.via || "") + (x?.pending ? x.pending.deadline + x.pending.summary : ""), was = sig(d);
   const stopWatch = every(4000, async () => { await loadDevices().catch(() => {}); const now = devices.find(x => x.id === id); if (sig(now) !== was && !document.querySelector("dialog")) render(); });
-  const stop = await ({ status: tabStatus, settings: mk ? tabMenus : tabConfig, console: tabConsole, backups: tabBackups, log: tabLog }[tab] || tabStatus)(page, d, query);
+  const stop = await ({ status: tabStatus, trouble: tabTrouble, settings: mk ? tabMenus : tabConfig, console: tabConsole, backups: tabBackups, log: tabLog }[tab] || tabStatus)(page, d, query);
   return () => { stopWatch(); clearInterval(waitTimer); stop?.(); };
 }
 const refresh = async () => { await loadDevices().catch(() => {}); render(); };
@@ -219,6 +219,70 @@ function tabStatus(page, d) {
         ...s.radios.flatMap(x => [[s.radios.length > 1 ? `${x.name} network` : "Network name", x.ssid], ["Mode", x.mode], ["Frequency", x.frequency && (/^\d+$/.test(x.frequency) ? `${x.frequency} MHz` : x.frequency)], ["Channel width", x.width && (/^\d+$/.test(x.width) ? `${x.width} MHz` : x.width)]])]),
         s.ports.length ? h("div", { class: "ports" }, s.ports.map(p => h("span", { class: p.up ? "up" : "" }, `${p.name} ${p.off ? "off" : p.up ? "up" : "down"}`))) : ""));
   });
+}
+// ---------- troubleshooting ----------
+const span = s => s >= 86400 ? `${Math.floor(s / 86400)} d ${Math.floor(s % 86400 / 3600)} h` : s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min` : `${Math.max(1, Math.round(s / 60))} min`;
+const speed = p => !p.mbps ? "" : (p.mbps >= 1000 ? `${p.mbps / 1000} Gbps` : `${p.mbps} Mbps`) + (p.half ? " half duplex" : "");
+const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+let eventKind = "";
+function tabTrouble(page, d) {
+  const out = h("div", {}, h("p", { class: "soft" }, "Reading ports, PPP, signal and the log…")), first = {}, act = can("tech");
+  const send = async (body, done) => { await api(`devices/${d.id}/fix`, body); toast(done); update(); };
+  const target = text("to", "", { placeholder: "8.8.8.8", inputmode: "url", "aria-label": "Address to ping" }), result = h("div", { role: "status" }), quick = h("div", { class: "quick" }), go = h("button", { class: "btn main" }, "Ping");
+  const pinger = h("div", { hidden: true });
+  page.append(out, pinger);
+  if (act) pinger.append(h("div", { class: "group" }, h("h2", {}, "Ping from this device")), quick, h("form", { class: "cmdline", onsubmit: async e => {
+    e.preventDefault(); const to = target.value.trim() || "8.8.8.8"; result.replaceChildren();
+    try {
+      const r = await busy(go, "Pinging", () => api(`devices/${d.id}/ping`, { address: to })), lost = r.sent - r.received;
+      result.replaceChildren(h("div", { class: "panel", style: "margin-top:12px" }, h("h2", { class: !r.received ? "bad" : lost ? "fair" : "good" }, !r.received ? `No answer from ${to}` : lost ? `${to} lost ${lost} of ${r.sent}` : `${to} answers`), r.received ? h("p", { class: "num" }, `Average ${r.average} ms, slowest ${r.worst} ms`) : h("p", {}, "It may be down, unreachable from here, or set not to answer pings.")));
+    } catch (x) { result.replaceChildren(h("p", { class: "err" }, x.message)); }
+  } }, target, go), result);
+  const more = (now, was) => now > was ? h("span", { class: "tag" }, `+${now - was} now`) : null;
+  const line = (mark, title, sub, right, open) => h("li", {}, h(open ? "button" : "div", { class: "item", onclick: open }, h("span", { class: "dot " + mark, "aria-hidden": "true" }), h("span", { class: "grow" }, h("b", {}, title), h("span", { class: "soft small" }, sub)), right, open && icon("go", 20)));
+  const count = (x, was) => [x.drops != null && h("span", { class: "num small " + (x.drops ? "" : "soft"), style: "white-space:nowrap" }, plural(x.drops, "drop")), more(x.drops, was.drops)];
+  function port(p) {
+    const cable = h("div"), s = sheet(p.name, [h("div", { style: "margin-top:12px" }, facts([["Now", p.off ? "Switched off" : p.up ? "Up" : "Down"], ["Speed", speed(p)], [p.since_boot ? "Drops since restart" : "Drops in the log", String(p.drops)], ["Last went down", p.last_down], ["Last came up", p.last_up], ["Damaged packets", p.errors ? String(p.errors) : "0"]])), cable], {
+      extra: act && [p.wired && p.restart && !p.up && !p.off && h("button", { class: "btn", type: "button", onclick: async e => { try { const r = await busy(e.currentTarget, "Testing", () => api(`devices/${d.id}/cable`, { name: p.name })); cable.replaceChildren(h("h2", { style: "margin-top:18px" }, "Cable test"), facts(r.map((x, i) => [`Pair ${i + 1}`, x.state === "normal" ? "Good" : `${x.state === "open" ? "Broken or not connected" : x.state === "shorted" ? "Shorted" : x.state}${x.metres && /\d/.test(x.metres) ? ` at about ${x.metres} m` : ""}`]))); } catch (x) { toast(x.message); } } }, "Test the cable"),
+        p.restart && !p.off && h("button", { class: "btn danger", type: "button", onclick: () => { s.close(); sheet(`Restart ${p.name}?`, h("p", { style: "margin-top:8px" }, "It goes off for about 8 seconds, then the router switches it back on by itself. Everything on that port loses connection for that time."), { danger: true, label: "Restart port", busyLabel: "Restarting", submit: () => send({ what: "interface", name: p.name }, `${p.name} is restarting.`) }); } }, "Restart port")] });
+  }
+  function ppp(c) {
+    const s = sheet(c.name, h("div", { style: "margin-top:12px" }, facts([["Now", c.off ? "Switched off" : c.up ? "Connected" : c.state || "Not connected"], ["Connected for", c.uptime], ["Address", c.address], ["Drops", String(c.drops)], ["Last drop", c.last_down]])), {
+      extra: act && c.restart && !c.off && h("button", { class: "btn main", type: "button", onclick: () => { s.close(); sheet(`Reconnect ${c.name}?`, h("p", { style: "margin-top:8px" }, "It disconnects for about 8 seconds, then the router dials again by itself."), { label: "Reconnect", busyLabel: "Reconnecting", submit: () => send({ what: "interface", name: c.name }, "Reconnecting.") }); } }, "Reconnect") });
+  }
+  const client = c => { const s = sheet(c.name, h("div", { style: "margin-top:12px" }, facts([["Now", c.online ? "Connected" : "Not connected"], ["Drops in the log", String(c.drops)], ["Last drop", c.last]])), { extra: act && c.online && h("button", { class: "btn", type: "button", onclick: async e => { try { await busy(e.currentTarget, "Disconnecting", () => send({ what: "session", name: c.name }, "Disconnected. It should log in again by itself.")); s.close(); } catch (x) { toast(x.message); } } }, "Disconnect so it logs in again") }); };
+  let shown = false;
+  const update = async () => {
+    let r;
+    try { r = await api(`devices/${d.id}/health`); }
+    catch (e) { const msg = h("div", { class: "panel" }, h("h2", { class: "bad" }, shown ? "Lost contact" : "Can't reach it"), h("p", { style: "margin-top:4px" }, e.message)); shown ? (out.firstChild.id === "lost" ? 0 : (msg.id = "lost", out.prepend(msg))) : out.replaceChildren(msg); return; }
+    const gapFacts = () => facts(r.outages.map(o => [when(o.since), o.until ? `for ${span(o.until - o.since)}` : "until now"]));
+    pinger.hidden = !r.reachable;
+    if (!r.reachable) {
+      const open = r.outages.find(o => !o.until), f = r.findings[0];
+      out.replaceChildren(h("div", { class: "panel" }, h("h2", { class: "bad" }, open ? `Down for ${span(r.now - open.since)}` : "Can't reach it"), h("p", { style: "margin-top:4px" }, open ? `The office lost contact ${when(open.since)}. It keeps trying.` : r.error)),
+        h("div", { class: "group" }, h("h2", {}, "Where to look")), h("ul", { class: "list" }, h("li", {}, h("div", { class: "item", style: "align-items:flex-start" }, h("span", { class: "dot " + (f.level === "bad" ? "down" : "warn"), style: "margin-top:6px", "aria-hidden": "true" }), h("span", { class: "grow" }, h("b", {}, f.title), h("span", { class: "small", style: "display:block" }, f.advice))))),
+        r.outages.length > 1 ? h("div", {}, h("div", { class: "group" }, h("h2", {}, "Lost contact, 7 days")), h("div", { class: "panel" }, gapFacts())) : "");
+      return;
+    }
+    if (!shown) { quick.replaceChildren(...[r.gateway && ["Gateway", r.gateway], ["Internet", "8.8.8.8"], ["DNS name", "google.com"]].filter(Boolean).map(([l, a]) => h("button", { type: "button", onclick: () => { target.value = a; go.click(); } }, l))); shown = true; }
+    for (const x of [...r.ports, ...r.ppp.clients]) first[x.name] ||= { drops: x.drops, errors: x.errors };
+    const day = r.outages.filter(o => (o.until || r.now) > r.now - 86400), kinds = [["", "All"], ["port", "Ethernet"], ["ppp", "PPP"], ["wireless", "Wireless"], ["power", "Power and restarts"]].filter(([k]) => !k || r.events.some(e => e.kind === k));
+    out.replaceChildren(...[
+      h("div", { class: "group" }, h("h2", {}, "What stands out")), h("ul", { class: "list" }, r.findings.map(f => h("li", {}, h("div", { class: "item", style: "align-items:flex-start" }, h("span", { class: "dot " + ({ bad: "down", fair: "warn" }[f.level] || ""), style: "margin-top:6px", role: "img", "aria-label": { bad: "Problem", fair: "Worth checking" }[f.level] || "Good" }), h("span", { class: "grow" }, h("b", {}, f.title), h("span", { class: "small", style: "display:block" }, f.advice)))))),
+      h("div", { class: "group" }, h("h2", {}, "Uptime")), h("div", { class: "panel" }, h("div", { class: "dbm" }, r.uptime ? span(r.uptime) : "Unknown"), r.uptime ? h("p", { class: "soft" }, `Running since ${when(r.now - r.uptime)}`) : "",
+        h("div", { style: "margin-top:12px" }, facts([...r.power.map(x => [x.label, x.value]), ["Lost contact, 24 hours", day.length ? `${day.length}x` : "Never"], ["Lost contact, 7 days", r.outages.length ? `${r.outages.length}x` : "Never"]])),
+        r.outages.length ? h("details", { style: "margin-top:12px", open: tabTrouble.gaps, ontoggle: e => tabTrouble.gaps = e.target.open }, h("summary", { style: "font-weight:600;min-height:32px;cursor:pointer" }, "When the office lost contact"), gapFacts()) : ""),
+      h("div", { class: "group" }, h("h2", {}, "Ports")), r.ports.length ? h("ul", { class: "list" }, r.ports.map(p => line(p.off ? "unknown" : p.up ? (first[p.name].drops < p.drops ? "warn" : "") : p.drops || p.last_down ? "down" : "unknown", p.name, p.off ? "Switched off" : p.up ? ["Up", speed(p)].filter(Boolean).join(", ") : p.last_down ? `Down since ${p.last_down}` : "No link", count(p, first[p.name]), () => port(p)))) : h("p", { class: "soft" }, "This firmware doesn't report its ports."),
+      act || r.ports.length ? h("p", { class: "soft small", style: "margin-top:8px" }, "Counts update by themselves. Move a cable and watch for a yellow +1.") : "",
+      r.ppp.clients.length || r.ppp.dropped.length ? [h("div", { class: "group" }, h("h2", {}, "PPP")), h("ul", { class: "list" }, r.ppp.clients.map(c => line(c.off ? "unknown" : c.up ? "" : "down", c.name, c.off ? "Switched off" : c.up ? ["Connected", c.uptime && `for ${c.uptime}`, c.address].filter(Boolean).join(", ") : c.state || "Not connected", count(c, first[c.name]), () => ppp(c))),
+        r.ppp.dropped.map(c => line(c.online ? "" : "down", c.name, `Client, last drop ${c.last}`, h("span", { class: "num small", style: "white-space:nowrap" }, plural(c.drops, "drop")), () => client(c))))] : "",
+      h("div", { class: "group" }, h("h2", {}, "Drops and events"), h("span", { class: "soft small" }, "Newest first")),
+      r.log_off ? h("p", { class: "soft", style: "margin-bottom:10px" }, "This antenna isn't keeping a log. Switch on System Log under Services on its own web page to see when drops happen.") : "",
+      kinds.length > 2 ? h("div", { class: "quick", style: "margin-top:0" }, kinds.map(([k, l]) => h("button", { "aria-pressed": String(eventKind === k), onclick: e => { eventKind = k; for (const b of e.currentTarget.parentNode.children) b.setAttribute("aria-pressed", String(b === e.currentTarget)); for (const li of out.querySelectorAll("[data-kind]")) li.hidden = !!k && li.dataset.kind !== k; } }, l))) : "",
+      r.events.length ? h("ul", { class: "list" }, r.events.slice(0, 60).map(e => h("li", { "data-kind": e.kind, hidden: !!eventKind && e.kind !== eventKind, style: "padding:10px 14px" }, h("span", { class: "soft small num", style: "display:block" }, e.time || "No time given"), h("span", { class: "small" + (e.bad ? " bad" : ""), style: "overflow-wrap:anywhere" }, e.text)))) : h("p", { class: "soft" }, "No drops in its log.")].flat());
+  };
+  return every(5000, update);
 }
 async function openPage(e, d) {
   const w = window.open("", "_blank"); // opened now, or phones block it as a pop-up

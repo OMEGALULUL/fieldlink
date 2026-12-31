@@ -373,6 +373,165 @@ def test_falls_back_to_the_other_address(tmp_path, monkeypatch):
     run(go())
 
 
+def trouble_tables():
+    t = tables()
+    t["/interface"] += [{"name": "ether3", "type": "ether", "running": "true", "disabled": "false", "link-downs": "46", "last-link-down-time": "2026-12-31 08:52:10", "rx-packet": "1000", "rx-error": "318", "_rate": "10Mbps"},
+                        {"name": 'pppoe "main"', "type": "pppoe-out", "running": "true", "disabled": "false", "link-downs": "4"},
+                        {"name": "<pppoe-joe>", "type": "pppoe-in", "running": "true", "disabled": "false"}]
+    t["/system/resource"][0]["uptime"] = "3h5m"
+    t["/ppp/active"] = [{"name": "joe", "address": "10.0.0.2"}]
+    t["/log"] = [{"time": "05:58:02", "topics": "system,error,critical", "message": "router was rebooted without proper shutdown"},
+                 {"time": "06:00:00", "topics": "system,info,account", "message": "user admin logged in from 10.0.0.1 via winbox"},
+                 *[{"time": f"07:0{n}:00", "topics": "pppoe,ppp,info", "message": "<pppoe-joe>: disconnected"} for n in range(5)],
+                 {"time": "07:05:00", "topics": "pppoe,ppp,info", "message": "<pppoe-joe-1>: disconnected"},
+                 {"time": "07:05:30", "topics": "pppoe,ppp,info", "message": "<pppoe-client-0112>: disconnected"},
+                 {"time": "08:52:10", "topics": "interface,info", "message": "WAN link down"}]
+    return t
+
+
+def test_router_troubleshooting(tmp_path):
+    async def go():
+        sv, m = make(tmp_path), RouterModel(trouble_tables(), boot=.3)
+        id = add(sv, "mikrotik", (await RouterWire(m).start()).port)
+        h = await sv.health(id)
+        ports = {p["name"]: p for p in h["ports"]}
+        assert h["uptime"] == 11100 and ports["ether3"]["drops"] == 46 and ports["ether3"]["mbps"] == 10 and not ports["ether2"]["up"] and "<pppoe-joe>" not in ports
+        assert [(c["name"], c["drops"], c["up"]) for c in h["ppp"]["clients"]] == [('pppoe "main"', 4, True)]
+        assert h["ppp"]["dropped"] == [{"name": "joe", "drops": 6, "last": "07:05:00", "online": True}, {"name": "client-0112", "drops": 1, "last": "07:05:30", "online": False}]
+        assert [e["kind"] for e in h["events"]] == ["port"] + ["ppp"] * 7 + ["power"] and h["gateway"] == "127.0.0.1"
+        titles = [f["title"] for f in h["findings"]]
+        for t in ("It lost power 3 hours ago", "ether3 only links at 10 Mbps", "ether3 dropped 46 times since the restart", "ether3 is receiving damaged data (318 errors)", "1 PPP client keeps dropping"):
+            assert t in titles, (t, titles)
+        r = await sv.ping(id, "8.8.8.8")
+        assert r["received"] == 5 and 2 <= r["average"] <= 10 and (await sv.ping(id, "10.0.0.99"))["received"] == 0
+        for bad in ("8.8.8.8; reboot", "-f", "$(reboot)", "a b", ""):
+            with pytest.raises(DeviceError):
+                await sv.ping(id, bad)
+        # restarting a port: the way back on is planned on the router before it goes off
+        order = []
+        real = m.call
+        async def spy(command, attrs, queries=None):
+            if command.split("/")[-1] in ("add", "disable"):
+                order.append(command)
+                if command.endswith("add"):
+                    assert attrs["interval"] == "8s"
+                    attrs = {**attrs, "interval": "1s"}
+            return await real(command, attrs, queries)
+        m.call = spy
+        await sv.fix(id, "tom", "interface", "ether3")
+        e3 = next(x for x in m.t["/interface"] if x["name"] == "ether3")
+        assert order == ["/system/scheduler/add", "/interface/disable"] and e3["disabled"] == "true"
+        assert await until(lambda: next(x for x in m.t["/interface"] if x["name"] == "ether3")["disabled"] == "false") and not m.t["/system/scheduler"]
+        await sv.fix(id, "tom", "interface", 'pppoe "main"')
+        assert r'find name="pppoe \"main\""' in m.t["/system/scheduler"][0]["on-event"]
+        # no planner, no switching off
+        async def no_scheduler(command, attrs, queries=None):
+            if command.startswith("/system/scheduler/add"):
+                from app.routeros import Trap
+                raise Trap("The router said: not allowed by device-mode")
+            return await real(command, attrs, queries)
+        m.call = no_scheduler
+        with pytest.raises(DeviceError, match="left alone"):
+            await sv.fix(id, "tom", "interface", "ether3")
+        assert next(x for x in m.t["/interface"] if x["name"] == "ether3")["disabled"] == "false"
+        with pytest.raises(DeviceError, match="no longer"):
+            await sv.fix(id, "tom", "interface", "bridge1")
+        m.call = real
+        await sv.fix(id, "tom", "session", "joe")
+        assert not m.t["/ppp/active"]
+        with pytest.raises(DeviceError, match="has a link"):
+            await sv.cable_test(id, "tom", "ether1")
+        assert (await sv.cable_test(id, "tom", "ether2"))[2] == {"state": "open", "metres": "14"}
+    run(go())
+
+
+def test_airos_troubleshooting(tmp_path):
+    async def go():
+        sv = make(tmp_path)
+        box = AirBox(tmp_path / "box", aircfg("Farm 9", "Test", "10.9.9.9", "5805", "20", "managed") + "ppp.status=enabled\n")
+        for d in ("proc/net", "sys/class/net/eth0", "sys/class/net/ath0", "var/log"):
+            (box.root / d).mkdir(parents=True)
+        put = lambda p, t: (box.root / p).write_text(t)
+        put("proc/uptime", "900.55 100.0\n")
+        put("proc/net/dev", "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+            "    lo:  100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n  eth0:81231144 50000 250 0 0 0 0 0 912213 431233 7 0 0 0 0 0\n  ath0: 71 41 0 0 0 0 0 0 71 33 0 0 0 0 0 0\n")
+        put("sys/class/net/eth0/carrier", "1\n"); put("sys/class/net/eth0/speed", "10\n"); put("sys/class/net/eth0/duplex", "half\n"); put("sys/class/net/ath0/carrier", "1\n")
+        put("var/log/messages", "Dec 31 07:14:58 pppd[412]: No response to 4 echo-requests\nDec 31 07:14:58 pppd[412]: Connection terminated.\nDec 31 07:20:01 pppd[412]: CHAP authentication failed\n"
+            "Dec 31 08:31:09 kernel: eth0: link down\nDec 31 08:31:11 kernel: eth0: link up (100Mbps/Full duplex)\nDec 31 08:31:12 dropbear[99]: Child connection from 10.0.0.1\n")
+        box.script("bin/ifconfig", ""); box.script("bin/ping", "printf 'PING\\n5 packets transmitted, 4 packets received, 20%% packet loss\\nround-trip min/avg/max = 1.1/2.5/9.0 ms\\n'; exit 0")
+        id = add(sv, "airos", (await box.start()).port)
+        h = await sv.health(id)
+        eth = next(p for p in h["ports"] if p["name"] == "eth0")
+        assert h["uptime"] == 900 and (eth["mbps"], eth["half"], eth["errors"], eth["drops"], eth["last_down"], eth["up"]) == (10, True, 257, 1, "Dec 31 08:31:09", True), eth
+        assert [p["name"] for p in h["ports"]] == ["ath0", "eth0"] and not h["log_off"]
+        c = h["ppp"]["clients"][0]
+        assert not c["up"] and c["drops"] == 1 and len(h["events"]) == 5 and h["events"][0]["time"] == "Dec 31 08:31:11"
+        titles = [f["title"] for f in h["findings"]]
+        for t in ("It restarted 15 minutes ago", "eth0 only links at 10 Mbps half duplex", "PPPoE is refused: wrong username or password"):
+            assert t in titles, (t, titles)
+        assert await sv.ping(id, "8.8.8.8") == {"sent": 5, "received": 4, "average": 2.5, "worst": 9.0}
+        with pytest.raises(DeviceError, match="Restart the antenna"):
+            await sv.fix(id, "tom", "interface", "eth0")
+        # firmware with none of the extras still gives an answer
+        from app.airos import read_health
+        bare = read_health("", {"lanSpeed": "100Mbps-Full"}, {}, [])
+        assert bare["ports"] == [] and bare["log_off"] and bare["uptime"] == 0
+    run(go())
+
+
+def test_findings():
+    from app.diagnose import event, findings
+    ok_port = {"name": "ether1", "wired": True, "up": True, "off": False, "mbps": 1000, "half": False, "drops": 1, "last_down": "", "errors": 3, "packets": 10**7, "since_boot": True}
+    link = {"name": "AP", "signal": -60, "quality": 95, "chains": [-62, -63]}
+    base = lambda **k: {"uptime": 10 * 86400, "ports": [ok_port], "ppp": {"clients": [], "dropped": []}, "events": [], "links": [link], "radio": True, **k}
+    titles = lambda h, *a: [f["title"] for f in findings(h, *a)]
+    assert titles(base()) == ["Nothing stands out"]
+    assert "weak at -83" in titles(base(links=[{**link, "signal": -83}]))[0]
+    assert "poor quality" in titles(base(links=[{**link, "quality": 40}]))[0]
+    assert "one polarity is 14 dB weaker" in titles(base(links=[{**link, "chains": [-60, -74]}]))[0]
+    assert titles(base(links=[])) == ["No wireless link"] and titles(base(links=[], radio=False)) == ["Nothing stands out"]
+    client = {"name": "pppoe-out1", "up": False, "off": False, "drops": 0}
+    ev = lambda t: event(t, "pppoe,ppp,info")
+    assert titles(base(ppp={"clients": [client], "dropped": []}, events=[ev("pppoe-out1: authentication failed")])) == ["pppoe-out1 is refused: wrong username or password"]
+    assert titles(base(ppp={"clients": [client], "dropped": []}, events=[ev("<pppoe-bob>: user bob authentication failed")])) == ["pppoe-out1 isn't connected"]
+    gaps = [{"since": 1000.0, "until": 1100.0}, {"since": 2000.0, "until": None}]
+    assert "this site dropped at the same time" in findings(base(), gaps, 3000.0, 2)[0]["advice"] and "Only this device" in findings(base(), gaps, 3000.0, 0)[0]["advice"]
+    # a clean restart after an old power loss isn't called a power loss
+    boots = [event("router rebooted by admin", "system,info"), event("router was rebooted without proper shutdown", "system,error")]
+    assert titles(base(uptime=600, events=boots)) == ["It restarted 10 minutes ago"]
+    assert event("user admin logged in from 10.0.0.1 via winbox", "system,info,account") is None
+
+
+def test_contact_history(tmp_path):
+    async def go():
+        sv, w = make(tmp_path), await RouterWire(RouterModel(tables())).start()
+        id, lim = add(sv, "mikrotik", w.port), asyncio.Semaphore(1)
+        rows = lambda: sv.db.all("SELECT * FROM outages")
+        await sv.check(sv.device(id), lim)
+        assert rows() == []
+        w.server.close()
+        await sv.check(sv.device(id), lim); await sv.check(sv.device(id), lim)
+        assert len(rows()) == 1 and rows()[0]["until"] is None
+        # down: our own history and the neighbours still say something
+        sv.db.run("UPDATE devices SET site='Ridge'"); sv.forget_all()
+        assert (await sv.health(id))["findings"][0]["title"] == "Check power first"
+        for n in range(3):
+            sv.up[sv.db.run("INSERT INTO devices(name,host,kind,login_id,site) VALUES(?,?,'airos',2,'Ridge')", f"n{n}", f"10.0.0.{n}")] = {"up": True, "at": 0}
+        h = await sv.health(id)
+        assert not h["reachable"] and h["findings"][0]["title"] == "The rest of Ridge is up" and h["outages"][0]["until"] is None
+        sv.up[2]["up"] = sv.up[3]["up"] = False
+        assert (await sv.health(id))["findings"][0]["title"] == "2 others at Ridge are down too"
+        sv.up[4]["up"] = False
+        assert (await sv.health(id))["findings"][0]["title"] == "Everything at Ridge is down"
+        w2 = await RouterWire(RouterModel(tables())).start()
+        sv.db.run("UPDATE devices SET api_port=? WHERE id=?", w2.port, id)
+        await sv.check(sv.device(id), lim)
+        assert len(rows()) == 1 and rows()[0]["until"]
+        h = await sv.health(id)
+        assert len(h["outages"]) == 1
+    run(go())
+
+
 def test_old_database_is_upgraded(tmp_path):
     import sqlite3
     c = sqlite3.connect(tmp_path / "f.db")

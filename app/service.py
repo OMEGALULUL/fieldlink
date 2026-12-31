@@ -1,7 +1,7 @@
 """Everything the app can do to a device, independent of the web pages in front of it."""
 import asyncio, ipaddress, json, re, secrets, socket, time
 
-from . import airos
+from . import airos, diagnose
 from .airos import AirOS
 from .common import DB, DeviceError, DeviceTimeout, Settings, Vault, hide_in_text, hide_secrets, is_public
 from .routeros import PLAIN_REFUSED, RouterOS, api_tls
@@ -277,6 +277,61 @@ class Service:
             self.db.audit(who, "Took a backup" if new else "Took a backup (no difference from the last one)", dev)
         return new
 
+    # ----- troubleshooting -----
+
+    async def health(self, dev_id):
+        dev, drv = await self.connect(dev_id)
+        try:
+            h, now = await drv.health(), time.time()
+        except DeviceTimeout as e:
+            self.lost(dev_id)
+            return self.unreachable(dev, str(e))
+        gaps = self.db.all("SELECT since, until FROM outages WHERE device_id=? AND since>? ORDER BY since DESC LIMIT 30", dev_id, now - 7 * DAY)
+        together = 0
+        if gaps and dev["site"]:
+            together = self.db.one("SELECT count(DISTINCT o.device_id) n FROM outages o JOIN devices d ON d.id=o.device_id "
+                                   "WHERE d.site=? AND o.device_id<>? AND abs(o.since-?)<150", dev["site"], dev_id, gaps[0]["since"])["n"]
+        return {**h, "reachable": True, "now": now, "outages": gaps, "together": together, "findings": diagnose.findings(h, gaps, now, together)}
+
+    def unreachable(self, dev, why):
+        """The device can't tell us anything, but our own history and its neighbours can."""
+        now = time.time()
+        gaps = self.db.all("SELECT since, until FROM outages WHERE device_id=? AND since>? ORDER BY since DESC LIMIT 30", dev["id"], now - 7 * DAY)
+        near = [d for d in self.db.all("SELECT id, name FROM devices WHERE site=? AND site<>'' AND id<>?", dev["site"], dev["id"]) if self.up.get(d["id"])]
+        down = [d["name"] for d in near if not self.up[d["id"]]["up"]]
+        if near and len(down) == len(near):
+            title, advice = f"Everything at {dev['site']} is down", "Look at the site's power first, then at the backhaul that feeds it."
+        elif len(down) > 1 or (down and len(near) < 4):
+            title, advice = f"{len(down)} other{'s' if len(down) > 1 else ''} at {dev['site']} {'are' if len(down) > 1 else 'is'} down too", "Look for what they share: a switch, a PoE supply or the link that feeds them. Down: " + ", ".join(down[:6]) + "."
+        elif near:
+            title, advice = f"The rest of {dev['site']} is up", "So it is this device: check its PoE injector, its cable and its own wireless link."
+        else:
+            title, advice = "Check power first", "Is the PoE injector's light on? Then check the cable and the wireless link that feeds it."
+        return {"reachable": False, "error": why, "now": now, "outages": gaps, "findings": [{"level": "bad" if down else "fair", "title": title, "advice": advice}]}
+
+    async def ping(self, dev_id, address):
+        address = str(address).strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}", address):
+            raise DeviceError("Type an IP address or a name to ping.")
+        return await (await self.connect(dev_id))[1].ping(address)
+
+    async def fix(self, dev_id, who, what, name):
+        """Small, self-healing actions. Only MikroTik can plan its own way back."""
+        dev, drv = await self.connect(dev_id)
+        if dev["kind"] != "mikrotik":
+            raise DeviceError("A Ubiquiti can't restart one port or PPPoE on its own safely. Restart the antenna instead.")
+        async with self.lock(dev_id):
+            await {"interface": drv.restart_interface, "session": drv.drop_session}[what](name)
+        self.db.audit(who, f"Restarted {name}" if what == "interface" else f"Disconnected PPP user {name}", dev)
+
+    async def cable_test(self, dev_id, who, name):
+        dev, drv = await self.connect(dev_id)
+        if dev["kind"] != "mikrotik":
+            raise DeviceError("The cable test is only on MikroTik.")
+        out = await drv.cable_test(name)
+        self.db.audit(who, f"Tested the cable on {name}", dev, ", ".join(f"{p['state']} {p['metres']}".strip() for p in out))
+        return out
+
     # ----- background work -----
 
     @staticmethod
@@ -298,8 +353,20 @@ class Service:
                         self.up[id] = {"up": True, "ms": round(1000 * (time.monotonic() - start)), "at": time.time()}
                         if self.via.get(id) != via and not (self.lock(id).locked() and tries > 1):
                             self.via[id] = via  # but never switch sides under a change that is being sent
+                        if tries > 1:
+                            self.note_contact(id, True)
                         return
         self.up[id] = {"up": False, "ms": None, "at": self.up.get(id, {}).get("at")}
+        if tries > 1:
+            self.note_contact(id, False)
+
+    def note_contact(self, id, up):
+        """Keep our own history of drops: a device forgets its log when it loses power."""
+        gap = self.db.one("SELECT id FROM outages WHERE device_id=? AND until IS NULL", id)
+        if up and gap:
+            self.db.run("UPDATE outages SET until=? WHERE id=?", time.time(), gap["id"])
+        elif not up and not gap and self.db.one("SELECT 1 FROM devices WHERE id=?", id):
+            self.db.run("INSERT INTO outages(device_id,since) VALUES(?,?)", id, time.time())
 
     async def check_all(self):
         limit = asyncio.Semaphore(50)
@@ -321,6 +388,7 @@ class Service:
             if idle > 90 and not self.lock(id).locked():
                 self.forget(id)
         self.db.run("DELETE FROM sessions WHERE expires < ?", time.time())
+        self.db.run("DELETE FROM outages WHERE since < ?", time.time() - 60 * DAY)
         for d in self.db.all("SELECT id FROM devices WHERE temp_until>0 AND temp_until<? AND id NOT IN (SELECT device_id FROM pending)", time.time()):
             self.drop_device(d["id"])
 

@@ -141,6 +141,9 @@ CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY, device_id INTEGER NOT
   at REAL NOT NULL, reason TEXT NOT NULL, body TEXT NOT NULL, digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at REAL NOT NULL, who TEXT NOT NULL, device_id INTEGER, device TEXT NOT NULL DEFAULT '',
   action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS outages(id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  since REAL NOT NULL, until REAL);
+CREATE INDEX IF NOT EXISTS outages_dev ON outages(device_id, since);
 CREATE INDEX IF NOT EXISTS audit_dev ON audit(device_id, id);
 CREATE INDEX IF NOT EXISTS backups_dev ON backups(device_id, id);
 """

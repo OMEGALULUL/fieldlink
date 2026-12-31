@@ -1,5 +1,11 @@
 # Changes
 
+## 1.2.0
+- New Troubleshoot tab for MikroTik and Ubiquiti: port and ethernet drops, PPP drops, uptime, power loss, damaged packets and an events list.
+- Says in plain words what stands out and what to check.
+- Ping from the device. On MikroTik also: restart a port, reconnect PPPoE, disconnect a PPP client, test a cable.
+- The server records when it loses contact with each device.
+
 ## 1.1.0
 - Connect to any MikroTik or Ubiquiti airMAX by typing its public or internal IP.
 - A device can have both an internal and a public address.

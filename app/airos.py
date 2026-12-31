@@ -1,6 +1,7 @@
 """Ubiquiti airMAX driver: airOS 6 (M series) and airOS 8 (AC series) over SSH."""
 import hashlib, ipaddress, json, re, time
 
+from . import diagnose
 from .common import DeviceError
 from .sshlink import SSHLink
 
@@ -99,6 +100,44 @@ def duration(sec):
     return f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m"
 
 
+def read_health(text, info, cfg, links) -> dict:
+    """Makes sense of what _health_text collected. Older firmware leaves some of it out."""
+    part = (text.split("@@@") + [""] * 6)[:6]
+    net = {}
+    for line in part[1].splitlines():
+        name, colon, rest = line.partition(":")
+        n = rest.split()
+        if colon and len(n) >= 12:
+            net[name.strip()] = {"packets": int(n[1]), "errors": int(n[2]) + int(n[10])}
+    line_state = {f[0]: f for f in (l.strip().split("|") for l in part[2].splitlines()) if len(f) == 5}
+    log_lines = [l for l in part[4].strip().splitlines() if l.strip()]
+    events = []
+    for l in reversed(log_lines or part[5].strip().splitlines()):
+        m = re.match(r"([A-Z][a-z]{2}\s+\d+ [\d:]{8})\s+(?:\S+\s+(?=\S+: ))?(.*)", l)  # "Dec 31 08:12:33 host process: text"
+        if e := diagnose.event(m[2] if m else l.strip(), "", m[1] if m else ""):
+            events.append(e)
+    lan = info.get("lanSpeed", "")
+    ports = []
+    for name in sorted(net):
+        if not re.fullmatch(r"eth\d+|ath\d+|ra\d+", name):
+            continue
+        wired, state = name.startswith("eth"), line_state.get(name, [name, "", "", "", ""])
+        gone = [e for e in events if e["kind"] == "port" and re.search(rf"\b{name}\b.*(link down|down|no carrier)", e["text"], re.I)]
+        speed = int(num(state[2]) or 0) or (int(m[1]) if wired and name == "eth0" and (m := re.match(r"(\d+)", lan)) else 0)
+        ports.append({"name": name, "wired": wired, "up": state[1] == "1" if state[1] else bool(speed), "off": False, "restart": False,
+                      "mbps": speed if wired and speed > 0 else None, "half": wired and "half" in (state[3] or lan).lower(),
+                      "drops": int(state[4]) // 2 if state[4].isdigit() else len(gone), "since_boot": state[4].isdigit(),
+                      "last_down": gone[0]["time"] if gone else "", "last_up": "", **net[name]})
+    clients = []
+    if cfg.get("ppp.status") == "enabled" or "ppp0" in net or cfg.get("ppp.1.status") == "enabled":
+        gone, addr = [e for e in events if e["kind"] == "ppp" and diagnose.PPP_DROP.search(e["text"])], re.search(r"inet addr:([\d.]+)", part[3])
+        clients.append({"name": "PPPoE", "up": "ppp0" in net and bool(addr), "off": False, "drops": len(gone), "last_down": gone[0]["time"] if gone else "",
+                        "last_up": "", "restart": False, "state": "", "uptime": "", "address": addr[1] if addr else ""})
+    up = part[0].split()
+    return {"uptime": int(num(up[0]) or 0) if up else 0, "power": [], "gateway": cfg.get("route.1.gateway", ""), "ports": ports,
+            "ppp": {"clients": clients, "dropped": []}, "events": events[:150], "links": links, "radio": True, "log_off": not log_lines}
+
+
 class AirOS:
     kind = "airos"
 
@@ -171,6 +210,26 @@ class AirOS:
                             "width": info.get("chanbw") or cfg.get("radio.1.chanbw", "")}],
                 "links": self._links(info, sta),
                 "ports": [{"name": f"LAN {lan}".strip(), "up": "unplug" not in lan.lower() and lan not in ("", "0"), "off": False}] if lan else []}
+
+    # ----- troubleshooting -----
+
+    async def _health_text(self):
+        return (await self.ssh.run(
+            "cat /proc/uptime; echo @@@; cat /proc/net/dev; echo @@@; for d in /sys/class/net/*; do echo \"${d##*/}|$(cat $d/carrier 2>/dev/null)|"
+            "$(cat $d/speed 2>/dev/null)|$(cat $d/duplex 2>/dev/null)|$(cat $d/carrier_changes 2>/dev/null)\"; done; echo @@@; "
+            "ifconfig ppp0 2>/dev/null; echo @@@; tail -n 400 /var/log/messages 2>/dev/null || logread 2>/dev/null; echo @@@; dmesg 2>/dev/null | tail -n 80", timeout=20))[1]
+
+    async def health(self):
+        info, sta, _ = await self._probe(False)
+        cfg = parse_cfg(await self.read_config())
+        return read_health(await self._health_text(), info, cfg, self._links(info, sta))
+
+    async def ping(self, address):
+        text = (await self.ssh.run(f"ping -c 5 -w 12 {address}", timeout=25))[1]  # the address was checked before it got here
+        m, t = re.search(r"(\d+) packets transmitted, (\d+)", text), re.search(r"= [\d.]+/([\d.]+)/([\d.]+)", text)
+        if not m:
+            raise DeviceError(f"The antenna couldn't ping {address}: {text.strip()[:120] or 'no answer'}")
+        return {"sent": int(m[1]), "received": int(m[2]), "average": num(t[1]) if t else None, "worst": num(t[2]) if t else None}
 
     # ----- config -----
 

@@ -1,11 +1,17 @@
 """MikroTik driver: the RouterOS API (works on v6 and v7) plus SSH for the console and exports."""
 import asyncio, hashlib, re, ssl, time
 
+from . import diagnose
 from .common import DeviceError, DeviceTimeout, is_public
 from .sshlink import SSHLink
 
 PATH_RE = re.compile(r"^(/[a-z0-9][a-z0-9-]*)+$")
 KEY_RE = re.compile(r"^\.?[a-z0-9][a-z0-9.-]*$")
+
+
+def quote(s: str) -> str:
+    """A name as a string inside a RouterOS script."""
+    return '"' + re.sub(r'([\\"$?])', r"\\\1", s) + '"'
 
 
 class Trap(DeviceError):
@@ -86,6 +92,7 @@ class RouterOS:
         self.ssh = SSHLink(dev["host"], dev["ssh_port"], username, password, dev["host_key"], on_new_key)
         self.r = self.w = None
         self.lock, self.used, self.absent = asyncio.Lock(), 0.0, {}
+        self.slow = (0, None, None)
 
     # ----- API plumbing -----
 
@@ -215,6 +222,124 @@ class RouterOS:
                 "uptime": res.get("uptime", ""), "cpu": first_number(res.get("cpu-load")),
                 "memory": round(100 * (total - free) / total) if total and free is not None else None,
                 "radios": radios, "links": await self.links(), "ports": ports}
+
+    # ----- troubleshooting -----
+
+    async def _ask(self, command, attrs=None):
+        """A question some models don't support: no answer is fine."""
+        try:
+            return (await self.talk(command, attrs))[0]
+        except Trap:
+            return []
+
+    async def _slow_facts(self, drops):
+        """The log and other heavy readings: once a minute, or as soon as a port drops."""
+        until, was, facts = self.slow
+        if time.monotonic() < until and was == drops:
+            return facts
+        log = [e for x in await self.maybe("/log") if (e := diagnose.event(x.get("message", ""), x.get("topics", ""), x.get("time", "")))][::-1]
+        power = []
+        for x in await self.maybe("/system/health"):
+            pairs = [(x["name"], x.get("value", ""), x.get("type", ""))] if "value" in x else [(k, v, "") for k, v in x.items() if k in ("voltage", "temperature", "cpu-temperature")]
+            power += [{"label": n.replace("-", " ").capitalize(), "value": f"{v} {u or ('V' if 'volt' in n else 'C' if 'temp' in n else '')}".strip()}
+                      for n, v, u in pairs if re.search("volt|temp", n)]
+        gateway = next((r["gateway"] for r in await self.rows("/ip/route", {"dst-address": "0.0.0.0/0"})
+                        if r.get("active") in ("true", "yes") and re.fullmatch(r"\d+(\.\d+){3}", r.get("gateway", ""))), "")
+        dropped, gone = {}, [(m[1], e["time"]) for e in log if (m := diagnose.CLIENT.search(e["text"]))]
+        if gone:
+            online = {x.get("name", "") for x in await self.maybe("/ppp/active")}
+            known = online | {n for n, _ in gone}
+            for name, at in gone:
+                # A second session of joe is logged as joe-1. Only a real joe makes it that; client-0112 is a name.
+                user = re.sub(r"-\d+$", "", name)
+                user = user if name not in online and user in known else name
+                c = dropped.setdefault(user, {"name": user, "drops": 0, "last": at, "online": user in online})
+                c["drops"] += 1
+        facts = {"events": log[:150], "power": power[:4], "gateway": gateway, "dropped": sorted(dropped.values(), key=lambda c: -c["drops"])[:15]}
+        self.slow = (time.monotonic() + 60, drops, facts)
+        return facts
+
+    async def health(self):
+        num = lambda v: int(re.sub(r"\D", "", str(v or "")) or 0)
+        yes = lambda v: v in ("true", "yes")
+        res, faces = (await self.rows("/system/resource") or [{}])[0], await self.rows("/interface")
+        wired = [x.get("name", "") for x in faces if x.get("type") == "ether"]
+        live = {x.get("name"): x for x in await self._ask("/interface/ethernet/monitor", {"numbers": ",".join(wired), "once": ""})} if wired else {}
+        frames = {x.get("name"): x for x in await self._ask("/interface/ethernet/print", {"stats": ""})} if wired else {}
+        ports, clients = [], []
+        for x in faces:
+            name, kind = x.get("name", ""), x.get("type", "")
+            base = {"name": name, "up": yes(x.get("running")), "off": yes(x.get("disabled")), "drops": num(x.get("link-downs")),
+                    "last_down": x.get("last-link-down-time", ""), "last_up": x.get("last-link-up-time", "")}
+            if kind.endswith("-out"):
+                clients.append({**base, "restart": kind == "pppoe-out"})
+            elif kind in ("ether", "wlan", "wifi", "wifiwave2", "w60g", "sfp", "lte"):
+                m, f = live.get(name, {}), frames.get(name, {})
+                rate = re.match(r"([\d.]+)([MG])", m.get("rate", ""))
+                bad = sum(num(f.get(k)) for k in ("rx-fcs-error", "rx-align-error", "rx-code-error", "tx-late-collision"))
+                ports.append({**base, "wired": kind == "ether", "mbps": int(float(rate[1]) * (1000 if rate[2] == "G" else 1)) if rate else None,
+                              "half": m.get("full-duplex") in ("false", "no"), "errors": bad or num(x.get("rx-error")) + num(x.get("tx-error")),
+                              "packets": num(x.get("rx-packet")), "since_boot": True, "restart": kind == "ether"})
+        slow = await self._slow_facts(sum(p["drops"] for p in ports + clients))
+        for c in clients:
+            m = (await self._ask("/interface/pppoe-client/monitor", {"numbers": c["name"], "once": ""}) or [{}])[0] if c["restart"] else {}
+            c.update(state=m.get("status", ""), uptime=m.get("uptime", ""), address=m.get("local-address", ""))
+        return {"uptime": diagnose.seconds(res.get("uptime")), "power": slow["power"], "gateway": slow["gateway"], "ports": ports,
+                "ppp": {"clients": clients, "dropped": slow["dropped"]}, "events": slow["events"], "links": await self.links(),
+                "radio": any(not p["wired"] and not p["off"] for p in ports), "log_off": False}
+
+    async def ping(self, address):
+        rows = (await self.talk("/ping", {"address": address, "count": "5"}, timeout=20))[0]
+        got = [t for r in rows if "time" in r and (t := self._ms(r["time"])) is not None]
+        return {"sent": max(len(rows), 1), "received": len(got), "average": round(sum(got) / len(got), 1) if got else None, "worst": max(got) if got else None}
+
+    @staticmethod
+    def _ms(text):
+        parts = dict((u, float(n)) for n, u in re.findall(r"([\d.]+)(ms|us|s)", text))
+        return round(parts.get("s", 0) * 1000 + parts.get("ms", 0) + parts.get("us", 0) / 1000, 1) if parts else None
+
+    async def restart_interface(self, name):
+        """Off and on again. The router does the 'on' by itself, in case the 'off' cuts us off."""
+        row = next((x for x in await self.rows("/interface") if x.get("name") == name), None)
+        if not row or not (row.get("type") == "ether" or row.get("type") == "pppoe-out"):
+            raise DeviceError("That port or PPPoE connection is no longer on the router.")
+        if row.get("disabled") in ("true", "yes"):
+            raise DeviceError(f"{name} is switched off. Turn it on under Settings instead.")
+        job = f"fieldlink-restart-{int(time.time() * 1000)}"
+        try:
+            await self.talk("/system/scheduler/add", {"name": job, "interval": "8s", "comment": "FieldLink: switches it back on, then removes itself.",
+                                                      "on-event": f"/interface enable [find name={quote(name)}]\n/system scheduler remove [find name=\"{job}\"]"})
+        except Trap as e:
+            raise DeviceError(f"The router wouldn't plan the switch back on, so {name} was left alone ({e}).")
+        if not await self.rows("/system/scheduler", {"name": job}):
+            raise DeviceError(f"The router didn't plan the switch back on, so {name} was left alone.")
+        try:
+            await self.talk("/interface/disable", {".id": row[".id"]}, timeout=6)
+        except DeviceTimeout:
+            pass  # we came in through it
+        self.slow = (0, None, None)
+
+    async def drop_session(self, user):
+        mine = [x for x in await self.rows("/ppp/active", {"name": user})]
+        if not mine:
+            raise DeviceError(f"{user} isn't connected right now.")
+        for x in mine:
+            await self.talk("/ppp/active/remove", {".id": x[".id"]})
+
+    async def cable_test(self, name):
+        row = next((x for x in await self.rows("/interface") if x.get("name") == name and x.get("type") == "ether"), None)
+        if not row:
+            raise DeviceError("That port is no longer on the router.")
+        if row.get("running") in ("true", "yes"):
+            raise DeviceError(f"{name} has a link. The cable test is for a port that stays down.")
+        try:
+            r = (await self.talk("/interface/ethernet/cable-test", {"numbers": name, "once": ""}, timeout=20))[0]
+        except Trap:
+            r = []
+        pairs = next((x["cable-pairs"] for x in r if x.get("cable-pairs")), "")
+        if not pairs:
+            raise DeviceError("This model can't test cables.")
+        return [{"state": s.partition(":")[0], "metres": s.partition(":")[2]} for s in pairs.split(",")]
 
     # ----- changing things -----
 

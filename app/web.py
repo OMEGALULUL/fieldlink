@@ -442,6 +442,32 @@ async def links(req):
     return web.json_response(await (await sv.connect(dev_id(req)))[1].links())
 
 
+@routes.get("/api/devices/{id}/health")
+@allow("viewer")
+async def health(req):
+    return web.json_response(await req.app["sv"].health(dev_id(req)))
+
+
+@routes.post("/api/devices/{id}/ping")
+@allow("tech")
+async def ping(req):
+    return web.json_response(await req.app["sv"].ping(dev_id(req), (await req.json())["address"]))
+
+
+@routes.post("/api/devices/{id}/fix")
+@allow("tech")
+async def fix(req):
+    b = await req.json()
+    await req.app["sv"].fix(dev_id(req), who(req), b["what"], str(b["name"]))
+    return web.json_response({"ok": True})
+
+
+@routes.post("/api/devices/{id}/cable")
+@allow("tech")
+async def cable(req):
+    return web.json_response(await req.app["sv"].cable_test(dev_id(req), who(req), str((await req.json())["name"])))
+
+
 @routes.get("/api/devices/{id}/menu")
 @allow("viewer")
 async def menu(req):
