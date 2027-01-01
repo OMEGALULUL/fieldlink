@@ -1,5 +1,8 @@
 # Changes
 
+## Unreleased
+- `setup-cloudflare.py` sets up the Cloudflare tunnel, the email login in front of it and the addresses in one go.
+
 ## 1.6.0
 - A red strip shows when the phone is offline or the office server can't be reached. What was on screen stays, with the time it is from, and it reconnects by itself.
 - A blue strip shows when the server has a newer FieldLink, with Update now and Later. It never reloads by itself.

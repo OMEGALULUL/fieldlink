@@ -41,6 +41,10 @@ Good when you already have a domain on Cloudflare. No VPN app on the phones, and
 
 The examples use `fieldlink.example.co.za`. The extra names `fieldlink-1`, `-2` and `-3` are for the antennas' own web pages, one antenna each at a time. They must be spelled like that.
 
+**The easy way:** `sudo python3 setup-cloudflare.py` on the FieldLink server does all of this. It needs a Cloudflare API token; the permissions are listed at the top of that file. It makes a tunnel of its own (service `fieldlink-tunnel`), so other tunnels on the server aren't touched. Run it again to change who may log in.
+
+By hand:
+
 1. **Access first**, so the address is never open. In Cloudflare Zero Trust, *Access > Applications > Add > Self-hosted*. Add all four hostnames to the one application. Add an *Allow* policy that lists each tech's email address. As login method use *One-time PIN*, because Google refuses to log in inside phone apps. A session of one week saves techs from logging in all day.
 2. **Then the tunnel.** Add these to the tunnel that runs on the FieldLink server, each with *No TLS Verify* on (it stays inside the server):
 
